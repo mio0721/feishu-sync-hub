@@ -8,13 +8,13 @@
   animation: fws-spin 1s linear infinite;
 }
 
-.fws-settings .setting-item {
-  align-items: center !important;
+.vertical-tab-content .fws-settings .setting-item {
+  align-items: center;
 }
 
-.fws-settings .setting-item-control {
-  align-self: center !important;
-  align-items: center !important;
+.vertical-tab-content .fws-settings .setting-item-control {
+  align-self: center;
+  align-items: center;
 }
 
 .theme-dark img[alt="飞书画板"] {

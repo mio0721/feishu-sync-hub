@@ -1,9 +1,9 @@
 {
   "id": "feishu-sync-hub",
   "name": "Feishu Sync Hub",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "minAppVersion": "1.11.4",
-  "description": "Manually sync selected Feishu knowledge spaces into Obsidian folders.",
+  "description": "Sync Feishu Wiki spaces with local folders via QR login, multi-account management, and batch push.",
   "author": "mio0721",
   "authorUrl": "https://github.com/mio0721",
   "isDesktopOnly": true
