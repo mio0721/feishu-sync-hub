@@ -1474,32 +1474,6 @@ module.exports = class FeishuStudy extends Plugin {
     this.addSettingTab(new Settings(this.app,this));
     this.ribbonEl=this.addRibbonIcon('cloud-download','Feishu Sync Hub',()=>this.openSettings());
     this.statusBarEl=this.addStatusBarItem ? this.addStatusBarItem() : null;
-    if (typeof document !== 'undefined') {
-      let st=document.getElementById('fws-spin-style');
-      if (!st) { st=document.createElement('style'); st.id='fws-spin-style'; document.head.appendChild(st); }
-      st.textContent='@keyframes fws-spin{to{transform:rotate(360deg)}} .fws-ribbon-spin svg{animation:fws-spin 1s linear infinite;} .fws-settings .setting-item{align-items:center !important;} .fws-settings .setting-item-control{align-self:center !important;align-items:center !important;} .theme-dark img[alt="飞书画板"]{filter:invert(0.88) hue-rotate(180deg);border-radius:6px;}';
-      st.textContent+=`
-        .fws-spaces{margin:24px 0;container-type:inline-size}
-        .fws-spaces .fws-bar{display:flex;align-items:center;gap:10px;min-width:0}
-        .fws-spaces .fws-muted{font-size:var(--font-ui-small);color:var(--text-muted);margin-right:auto}
-        .fws-spaces .fws-list,.fws-spaces .fws-more{background:var(--background-secondary);border:1px solid var(--background-modifier-border);border-radius:10px;margin:12px 0;overflow:auto}
-        .fws-spaces .fws-list{max-height:288px}
-        .fws-spaces .fws-list>.fws-muted{padding:20px;text-align:center}
-        .fws-spaces .fws-list .fws-bar{padding:10px 14px}
-        .fws-spaces .fws-list .fws-bar+.fws-bar{border-top:1px solid var(--background-modifier-border)}
-        .fws-spaces .fws-title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:help;font-size:var(--font-ui-medium)}
-        .fws-spaces .fws-list input{width:45%;min-width:0}
-        .fws-spaces .fws-more{padding:12px}
-        .fws-spaces .fws-more input{flex:1;min-width:0}
-        .fws-spaces .fws-more>*+*{margin-top:10px}
-        .fws-spaces .checkbox-container{flex-shrink:0}
-        .fws-spaces>.fws-bar{flex-wrap:wrap}
-        @container (max-width:390px){
-          .fws-spaces>.fws-bar:last-child .fws-muted{width:100%}
-          .fws-spaces .fws-list .fws-bar{flex-wrap:wrap}
-          .fws-spaces .fws-list input{order:3;width:100%}
-        }`;
-    }
     this.addCommand({id:'check-study',name:'完整预检飞书知识库（只读）',callback:()=>this.runImport(true)});
     this.addCommand({id:'preview-study',name:'预览知识库一级目录',callback:()=>this.runPreview()});
     this.addCommand({id:'import-study',name:'同步飞书知识库',callback:()=>this.confirmImport()});
@@ -1513,7 +1487,6 @@ module.exports = class FeishuStudy extends Plugin {
   onunload() {
     if (this.autoSyncTimer) { clearInterval(this.autoSyncTimer); this.autoSyncTimer = null; }
     if (this.startupTimer) { clearTimeout(this.startupTimer); this.startupTimer = null; }
-    if (typeof document !== 'undefined') document.getElementById('fws-spin-style')?.remove();
   }
   setupAutoSync() {
     if (this.autoSyncTimer) { clearInterval(this.autoSyncTimer); this.autoSyncTimer = null; }

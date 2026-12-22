@@ -16,7 +16,7 @@
 - **Upload & Batch Migration (Obsidian → Feishu)**: Create new wiki spaces directly, push single notes or entire folders while preserving directory hierarchy (including Folder Notes), with centered display math, native tables, local `_assets` image upload, and crash-safe resume.
 
 ### Installation
-1. Download `main.js` and `manifest.json` from the latest [GitHub Release](https://github.com/mio0721/feishu-sync-hub/releases) (or unzip `feishu-sync-hub-*.zip`).
+1. Download `main.js`, `manifest.json`, and `styles.css` from the latest [GitHub Release](https://github.com/mio0721/feishu-sync-hub/releases) (or unzip `feishu-sync-hub-*.zip`).
 2. Place them in `<YourVault>/.obsidian/plugins/feishu-sync-hub/`.
 3. Restart Obsidian and enable **Feishu Sync Hub** in **Settings → Community plugins**.
 
@@ -45,7 +45,7 @@ node test.js
 - **单篇推送与整库迁移（Obsidian → 飞书）**：支持在已解锁的可读写账号下直接新建知识库、单篇或整库批量推送（自动保留目录层级与 Folder Notes），支持居中公式块、原生表格（4 并发写入）、本地 `_assets` 图片上传与断点续传/缺图补传。
 
 ### 安装与升级
-1. 从 [GitHub Releases](https://github.com/mio0721/feishu-sync-hub/releases) 下载 `main.js` 和 `manifest.json`（或解压 `feishu-sync-hub-*.zip`）。
+1. 从 [GitHub Releases](https://github.com/mio0721/feishu-sync-hub/releases) 下载 `main.js`、`manifest.json` 和 `styles.css`（或解压 `feishu-sync-hub-*.zip`）。
 2. 放入 `<你的仓库>/.obsidian/plugins/feishu-sync-hub/`（升级时保留 `data.json` 和原密钥）。
 3. 重启 Obsidian，在 **设置 → 第三方插件** 中启用 **Feishu Sync Hub**。
 

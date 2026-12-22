@@ -4,3 +4,10 @@ node_modules/
 Thumbs.db
 *.zip
 *.log
+.env
+.env.*
+.poc-state.json
+*.pem
+*.key
+auth-poc/
+.obsidian/

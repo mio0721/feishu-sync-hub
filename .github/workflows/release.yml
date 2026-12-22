@@ -37,7 +37,7 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           mkdir -p dist/feishu-sync-hub
-          cp main.js manifest.json dist/feishu-sync-hub/
+          cp main.js manifest.json styles.css dist/feishu-sync-hub/
           (cd dist && zip -r "../feishu-sync-hub-${TAG}.zip" feishu-sync-hub)
 
       - name: Create GitHub Release
@@ -49,4 +49,5 @@ jobs:
           files: |
             main.js
             manifest.json
+            styles.css
             feishu-sync-hub-${{ steps.meta.outputs.tag }}.zip
