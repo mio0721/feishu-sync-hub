@@ -4,8 +4,8 @@ const zlib = require('zlib');
 
 const API = 'https://open.feishu.cn/open-apis';
 const ACCOUNTS_API = 'https://accounts.feishu.cn';
-const QUICK_SCOPES = ['wiki:wiki:readonly', 'docx:document:readonly', 'drive:drive:readonly', 'sheets:spreadsheet:readonly', 'board:whiteboard:node:read'];
-const QUICK_WRITE_SCOPES = ['wiki:wiki', 'docx:document', 'drive:drive', 'sheets:spreadsheet:readonly', 'board:whiteboard:node:read'];
+const QUICK_SCOPES = ['wiki:wiki:readonly', 'docx:document:readonly', 'drive:drive:readonly', 'drive:export:readonly', 'sheets:spreadsheet:readonly', 'board:whiteboard:node:read'];
+const QUICK_WRITE_SCOPES = ['wiki:wiki', 'docx:document', 'drive:drive', 'drive:export:readonly', 'sheets:spreadsheet:readonly', 'board:whiteboard:node:read'];
 function scopesForMode(permissionMode) {
   return permissionMode === 'readwrite' ? QUICK_WRITE_SCOPES : QUICK_SCOPES;
 }
@@ -28,7 +28,7 @@ function accountSecretId(accountId, kind) {
   const hash = digest(String(accountId || '')).slice(0, 12);
   return 'fws-acct-' + hash + '-' + suffix;
 }
-const DEFAULTS = { authMode: '', quickAuth: null, accounts: [], activeAccountId: '', sharedQuickAppId: '', appId: '', secretId: '', spaceId: '', spaceName: '', destDir: '', spaces: [], importedHashes: {}, importedNodes: {}, remoteTimes: {}, accountStates: {}, conflictPolicy: 'protect', maxAssetMB: 25, fastSkip: true, autoSync: false, syncIntervalMin: 30, syncOnStartup: false, lastSyncTime: 0 };
+const DEFAULTS = { authMode: '', quickAuth: null, accounts: [], activeAccountId: '', sharedQuickAppId: '', appId: '', secretId: '', spaceId: '', spaceName: '', destDir: '', spaces: [], importedHashes: {}, importedNodes: {}, remoteTimes: {}, accountStates: {}, conflictPolicy: 'protect', maxAssetMB: 25, slideExportTimeoutSec: 90, fastSkip: true, autoSync: false, syncIntervalMin: 30, syncOnStartup: false, lastSyncTime: 0 };
 async function runPool(items, limit, worker) {
   const list = Array.from(items || []);
   if (!list.length) return;
@@ -211,7 +211,7 @@ function normalizeFrontmatter(text) {
   const rest = text.slice(m[0].length).replace(/^\n+/, '');
   return '---\n' + out.join('\n') + '\n---\n\n' + rest;
 }
-function render(blocks, root, imageMap = {}, docMap = null) {
+function render(blocks, root, imageMap = {}, docMap = null, mediaErrors = {}) {
   const map = new Map(blocks.map(x => [x.block_id, x])), visited = new Set(), warnings = [];
   function walk(id, depth = 0) {
     if (visited.has(id)) { warnings.push('重复内容块 ' + id); return ''; }
@@ -249,19 +249,44 @@ function render(blocks, root, imageMap = {}, docMap = null) {
     if (b.table && b.table.property) {
       const prop=b.table.property, cols=prop.column_size, rows=prop.row_size;
       const cells=b.table.cells?.length ? b.table.cells : kids;
-      const merged=(prop.merge_info || []).some(m => (m.row_span || 1)>1 || (m.col_span || 1)>1);
-      if (Number.isInteger(cols) && Number.isInteger(rows) && cols>0 && rows>0 && cells.length===rows*cols && !merged) {
-        const values=cells.map(cid=>walk(cid,depth).trim().replace(/\|/g,'\\|').replace(/\n+/g,'<br>'));
-        const lines=[];
-        for(let i=0;i<rows;i++) {
-          lines.push('| '+values.slice(i*cols,(i+1)*cols).join(' | ')+' |');
-          if(i===0) lines.push('| '+Array(cols).fill('---').join(' | ')+' |');
+      const mergeInfo=prop.merge_info || [];
+      const merged=mergeInfo.some(m => (m?.row_span || 1)>1 || (m?.col_span || 1)>1);
+      if (Number.isInteger(cols) && Number.isInteger(rows) && cols>0 && rows>0 && cells.length===rows*cols) {
+        if (!merged) {
+          const values=cells.map(cid=>walk(cid,depth).trim().replace(/\|/g,'\\|').replace(/\n+/g,'<br>'));
+          const lines=[];
+          for(let i=0;i<rows;i++) {
+            lines.push('| '+values.slice(i*cols,(i+1)*cols).join(' | ')+' |');
+            if(i===0) lines.push('| '+Array(cols).fill('---').join(' | ')+' |');
+          }
+          if (!prop.header_row) {
+            const divider=lines.splice(1,1)[0];
+            lines.unshift('| '+Array(cols).fill(' ').join(' | ')+' |',divider);
+          }
+          return lines.join('\n')+'\n\n';
         }
-        if (!prop.header_row) {
-          const divider=lines.splice(1,1)[0];
-          lines.unshift('| '+Array(cols).fill(' ').join(' | ')+' |',divider);
+        // Merged cells -> HTML table with rowspan / colspan (natively rendered by Obsidian)
+        const covered=new Set();
+        const escHtml=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n+/g,'<br>');
+        const html=['<table>'];
+        for(let r=0;r<rows;r++) {
+          html.push('  <tr>');
+          for(let c=0;c<cols;c++) {
+            const idx=r*cols+c;
+            const raw=walk(cells[idx],depth).trim();
+            if(covered.has(idx)) continue;
+            const mi=mergeInfo[idx]||{};
+            const rs=Math.max(1,Number(mi.row_span)||1);
+            const cs=Math.max(1,Number(mi.col_span)||1);
+            for(let dr=0;dr<rs;dr++) for(let dc=0;dc<cs;dc++) if(dr||dc) covered.add((r+dr)*cols+(c+dc));
+            const tag=(r===0 && prop.header_row)?'th':'td';
+            const attrs=(rs>1?' rowspan="'+rs+'"':'')+(cs>1?' colspan="'+cs+'"':'');
+            html.push('    <'+tag+attrs+'>'+escHtml(raw)+'</'+tag+'>');
+          }
+          html.push('  </tr>');
         }
-        return lines.join('\n')+'\n\n';
+        html.push('</table>');
+        return html.join('\n')+'\n\n';
       }
       warnings.push('复杂或合并表格未能完整转换：'+id);
       return '[复杂表格：请查看飞书原文]\n\n'+cells.map(k=>walk(k,depth)).join('');
@@ -275,16 +300,19 @@ function render(blocks, root, imageMap = {}, docMap = null) {
     if (b.file) {
       const path=imageMap[b.file.token];
       if (path) return '[附件 '+safeName(b.file.name).replace(/[[\]]/g,'_')+']('+path+')\n\n';
-      warnings.push('附件未下载 '+safeName(b.file.name)); return '[附件未下载]\n\n';
+      const reason=mediaErrors[b.file.token];
+      warnings.push('附件未下载 '+safeName(b.file.name)+(reason?'（'+reason+'）':'')); return '[附件未下载]\n\n';
     }
     if (b.image && b.image.token) {
       if (imageMap[b.image.token]) return '![' + '飞书图片' + '](' + imageMap[b.image.token] + ')\n\n';
-      warnings.push('图片未下载：' + b.image.token); return '[图片未下载]\n\n';
+      const reason=mediaErrors[b.image.token];
+      warnings.push('图片未下载：' + b.image.token+(reason?'（'+reason+'）':'')); return '[图片未下载]\n\n';
     }
     if (b.board || b.block_type === 43) {
       const key = b.board?.token ? 'board:' + b.board.token : '';
       if (key && imageMap[key]) return '![飞书画板](' + imageMap[key] + ')\n\n';
-      warnings.push('飞书画板未导出（' + id + '）'); return '[飞书画板：请查看飞书原文]\n\n';
+      const reason=key?mediaErrors[key]:'';
+      warnings.push('飞书画板未导出（' + (reason || id) + '）'); return '[飞书画板：请查看飞书原文]\n\n';
     }
     warnings.push('未支持内容块类型 ' + b.block_type + '（' + id + '）');
     return '[未转换的飞书内容块：' + b.block_type + ']\n\n' + kids.map(k => walk(k, depth)).join('');
@@ -456,6 +484,27 @@ class Api {
     if(!ext) throw Error('不支持的文件格式');
     return {bytes,ext};
   }
+  async exportSlide(token, ext = 'pdf', limit = LIMIT, timeoutSec = 90) {
+    const safeTok = validId(token);
+    const created = await this.post('/drive/v1/export_tasks', { file_extension: ext, token: safeTok, type: 'slides' });
+    const ticket = created?.ticket;
+    if (!ticket) throw Error('创建幻灯片导出任务失败：未返回 ticket');
+    const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 90) * 1000;
+    let fileToken = '';
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 2000));
+      const d = await this.get('/drive/v1/export_tasks/' + validId(ticket), { token: safeTok });
+      const res = d?.result || d || {};
+      if (res.job_status === 0 && res.file_token) { fileToken = res.file_token; break; }
+      if (res.job_status >= 3) throw Error('幻灯片导出失败（状态 ' + res.job_status + (res.job_error_msg ? '：' + res.job_error_msg : '') + '）');
+    }
+    if (!fileToken) throw Error('导出超时（重新同步可能成功，或在设置中调大「导出任务超时」）');
+    const r = await readRequest({ url: API + '/drive/v1/export_tasks/file/' + validId(fileToken) + '/download', headers: { Authorization: 'Bearer ' + this.token } });
+    if (r.status !== 200) throw Error('幻灯片下载 HTTP ' + r.status);
+    const bytes = r.arrayBuffer;
+    if (!bytes?.byteLength || bytes.byteLength > limit) throw Error('导出文件为空或超过 ' + Math.round(limit / 1024 / 1024) + ' MiB');
+    return { bytes, ext };
+  }
   async boardImage(token,limit=LIMIT) {
     const r = await readRequest({url:API+'/board/v1/whiteboards/'+validId(token)+'/download_as_image',headers:{Authorization:'Bearer '+this.token}});
     if(r.status!==200) throw Error('画板导出 HTTP '+r.status+(r.status===403?'（请确认已开通 board:whiteboard:node:read 权限）':''));
@@ -494,6 +543,35 @@ function extractSpaceId(input) {
   if (/^[A-Za-z0-9_-]+$/.test(s)) return s;
   const m = s.match(/(?:space_id=|\/spaces?\/|\/wiki\/settings\/)([A-Za-z0-9_-]+)/i);
   return m ? m[1] : '';
+}
+function groupIssues(list) {
+  const groups = new Map();
+  const order = [];
+  for (const raw of list || []) {
+    const clean = String(raw || '').replace(/\n/g, ' ').trim();
+    if (!clean) continue;
+    const idx = clean.indexOf('：');
+    let head = '', body = clean;
+    if (idx > 0 && idx < 160) {
+      head = clean.slice(0, idx).trim();
+      body = clean.slice(idx + 1).trim();
+    }
+    const key = head || '__general__';
+    if (!groups.has(key)) {
+      groups.set(key, { head, items: [] });
+      order.push(key);
+    }
+    groups.get(key).items.push(body);
+  }
+  return order.map(k => groups.get(k));
+}
+function formatReportMarkdown(heading, list) {
+  const blocks = ['# ' + heading];
+  for (const g of groupIssues(list)) {
+    if (g.head) blocks.push('##### ' + g.head + '\n' + g.items.map(x => '- ' + x).join('\n'));
+    else blocks.push(g.items.map(x => '- ' + x).join('\n'));
+  }
+  return blocks.join('\n\n') + '\n';
 }
 class ResultModal extends Modal {
   constructor(app, info) { super(app); this.info=info; }
@@ -550,10 +628,22 @@ class ResultModal extends Modal {
     const section=(heading,list,isWarn)=>{
       if(!list?.length) return;
       el.createEl('h3',{text:heading+'（'+list.length+'）',attr:{style:'margin:14px 0 6px;font-size:13px;font-weight:600;'+(isWarn?'color:var(--text-error);':'color:var(--text-normal);')}});
-      const box=el.createDiv({attr:{style:'max-height:220px;overflow-y:auto;border-radius:8px;background:var(--background-secondary);border:1px solid var(--background-modifier-border);font-size:13px;'}});
-      list.forEach((line,idx)=>{
-        box.createEl('div',{text:line,attr:{style:'padding:7px 12px;line-height:1.5;word-break:break-word;'+(idx?'border-top:1px solid var(--background-modifier-border);':'')}});
-      });
+      const box=el.createDiv({attr:{style:'max-height:240px;overflow-y:auto;border-radius:8px;background:var(--background-secondary);border:1px solid var(--background-modifier-border);font-size:13px;'}});
+      if (isWarn) {
+        groupIssues(list).forEach((g, idx) => {
+          const card = box.createDiv({ attr: { style: 'padding:9px 12px;' + (idx ? 'border-top:1px solid var(--background-modifier-border);' : '') } });
+          if (g.head) {
+            card.createEl('div', { text: g.head, attr: { style: 'font-weight:600;font-size:13px;margin-bottom:4px;word-break:break-all;color:var(--text-normal);' } });
+          }
+          for (const item of g.items) {
+            card.createEl('div', { text: '• ' + item, attr: { style: 'font-size:12px;line-height:1.55;color:var(--text-muted);padding-left:6px;word-break:break-word;' } });
+          }
+        });
+      } else {
+        list.forEach((line,idx)=>{
+          box.createEl('div',{text:line,attr:{style:'padding:7px 12px;line-height:1.5;word-break:break-word;'+(idx?'border-top:1px solid var(--background-modifier-border);':'')}});
+        });
+      }
     };
     section('需检查 / 冲突 / 警告',issues,true);
     section('文件明细',items,false);
@@ -1442,11 +1532,21 @@ class BatchPushModal extends Modal {
 }
 
 class Confirm extends Modal {
-  constructor(app, text, action) { super(app); this.message=text; this.action=action; }
+  constructor(app, targets, action) { super(app); this.targets=Array.isArray(targets)?targets:[]; this.action=action; }
   onOpen() {
-    this.contentEl.createEl('h2',{text:'同步飞书知识库'});
-    this.contentEl.createEl('p',{text:this.message});
-    new Setting(this.contentEl).addButton(b=>b.setButtonText('取消').onClick(()=>this.close())).addButton(b=>b.setButtonText('开始同步').setCta().onClick(()=>{this.close(); void this.action();}));
+    const el=this.contentEl; el.empty();
+    el.createEl('h2',{text:'同步飞书知识库',attr:{style:'margin:0 0 8px;font-size:18px;'}});
+    el.createEl('div',{text:'将同步以下 '+this.targets.length+' 个知识库：',attr:{style:'font-size:13px;color:var(--text-muted);margin-bottom:8px;'}});
+    const box=el.createDiv({attr:{style:'max-height:220px;overflow-y:auto;border:1px solid var(--background-modifier-border);border-radius:8px;background:var(--background-secondary);margin-bottom:10px;'}});
+    this.targets.forEach((t,idx)=>{
+      const row=box.createDiv({attr:{style:'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;font-size:13px;'+(idx?'border-top:1px solid var(--background-modifier-border);':'')}});
+      row.createEl('span',{text:t.label,attr:{style:'font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'}});
+      row.createEl('span',{text:'→  '+t.dest,attr:{style:'color:var(--text-muted);font-family:var(--font-monospace);font-size:12px;flex-shrink:0;'}});
+    });
+    el.createEl('div',{text:'冲突按设置处理，有转换警告时自动跳过更新以保护本地笔记。',attr:{style:'font-size:12px;color:var(--text-muted);margin-bottom:14px;'}});
+    const footer=el.createDiv({attr:{style:'display:flex;justify-content:flex-end;gap:8px;'}});
+    footer.createEl('button',{text:'取消'}).addEventListener('click',()=>this.close());
+    footer.createEl('button',{text:'开始同步',cls:'mod-cta'}).addEventListener('click',()=>{this.close(); void this.action();});
   }
   onClose(){this.contentEl.empty();}
 }
@@ -1510,8 +1610,7 @@ module.exports = class FeishuStudy extends Plugin {
   confirmImport() {
     try {
       const targets=this.getTargets();
-      const summary=targets.map(t=>t.label+' → '+t.dest).join('；');
-      new Confirm(this.app,'将同步 '+targets.length+' 个知识库（'+summary+'）。冲突按设置处理，有转换警告时跳过更新。',()=>this.runImport()).open();
+      new Confirm(this.app,targets,()=>this.runImport()).open();
     } catch(e){new Notice('配置有误：'+e.message,15000);}
   }
   getDefaultDestPrefix() {
@@ -2179,6 +2278,10 @@ module.exports = class FeishuStudy extends Plugin {
     const safeMb = Number.isFinite(mb) && mb >= 1 && mb <= 500 ? Math.round(mb) : 25;
     return { mb: safeMb, bytes: safeMb * 1024 * 1024 };
   }
+  getSlideTimeoutSec() {
+    const sec = Number(this.settings.slideExportTimeoutSec);
+    return Number.isFinite(sec) && sec >= 30 && sec <= 600 ? Math.round(sec) : 90;
+  }
   async resolveConflict(c, mode) {
     const check = () => { if (c.sessionEpoch != null) this.assertSession(c.sessionEpoch); };
     check();
@@ -2214,8 +2317,9 @@ module.exports = class FeishuStudy extends Plugin {
       const api=await this.client(); this.assertSession(sessionEpoch); const self=this; const traversed=new Set();
       const entries=[], docMap=new Map();
       async function collect(spaceId, parent, dir) {
+        self.assertSession(sessionEpoch);
         const nodes=await api.pages('/wiki/v2/spaces/'+spaceId+'/nodes',parent ? {parent_node_token:parent} : {});
-        const names=new Set();
+        const names=new Set(), childDirs=[];
         for (const n of nodes) {
           const id=validId(n.node_token); if (traversed.has(id)) {issues.push('重复节点 '+id); continue;} traversed.add(id);
           const base=safeName(n.title);
@@ -2228,17 +2332,20 @@ module.exports = class FeishuStudy extends Plugin {
             docMap.set(id,linkTarget);
             if(n.obj_token) docMap.set(n.obj_token,linkTarget);
           }
-          if (n.has_child) {
-            try {await collect(spaceId,id,normalizePath(dir+'/'+base));}
-            catch(e){issues.push(n.title+' 子目录失败 '+e.message);}
-          }
+          if (n.has_child) childDirs.push({id, title:n.title, subDir:normalizePath(dir+'/'+base)});
+        }
+        if (childDirs.length) {
+          await runPool(childDirs, 4, async ({id, title, subDir}) => {
+            try { await collect(spaceId, id, subDir); }
+            catch(e){ issues.push(title+' 子目录失败 '+e.message); }
+          });
         }
       }
-      for(const t of targets) {
+      await runPool(targets, 3, async (t) => {
         this.setSyncStatus(modeLabel+'：扫描 '+t.label+'…');
         try { await collect(t.spaceId,null,t.dest); }
         catch(e) { issues.push('知识库「'+t.label+'」读取失败：'+e.message); }
-      }
+      });
       let doneCount=0;
       const totalCount=entries.length;
       const hasMissingAssets=(text, dir)=>{
@@ -2253,6 +2360,7 @@ module.exports = class FeishuStudy extends Plugin {
         self.assertSession(sessionEpoch);
         doneCount++;
         const shortName=(n.title||id).slice(0,18);
+        const itemLabel=normalizePath(dir+'/'+base);
         this.setSyncStatus(modeLabel+' '+doneCount+'/'+totalCount+' · '+shortName);
         if (n.obj_type === 'docx') {
           const file=normalizePath(dir+'/'+base+'.md');
@@ -2264,12 +2372,12 @@ module.exports = class FeishuStudy extends Plugin {
             const oldRemote=Number(self.settings.remoteTimes[file]);
             if (!dry && existing && self.settings.fastSkip !== false && Number.isFinite(remoteTime) && remoteTime>0 && Number.isFinite(oldRemote) && oldRemote>0 && remoteTime===oldRemote) {
               const localText=await self.app.vault.read(existing);
-              if (digest(localText)===self.settings.importedHashes[file] && !hasMissingAssets(localText, dir)) {
+              if (digest(localText)===self.settings.importedHashes[file] && !hasMissingAssets(localText, dir) && !/\[(附件|图片)未下载\]/.test(localText)) {
                 skipped++;
                 return;
               }
             }
-            const doc=validId(n.obj_token), blocks=await api.pages('/docx/v1/documents/'+doc+'/blocks'), images=Object.create(null);
+            const doc=validId(n.obj_token), blocks=await api.pages('/docx/v1/documents/'+doc+'/blocks'), images=Object.create(null), mediaErrors=Object.create(null);
             let imageFailed=false;
             const extra=[], pendingAssets=[];
             for(const b of blocks) if(b.sheet){
@@ -2294,7 +2402,7 @@ module.exports = class FeishuStudy extends Plugin {
                   pendingAssets.push({assets,target,bytes:im.bytes});
                 }
                 images[mapKey]='./_assets/'+name;
-              } catch(e) {imageFailed=true; issues.push((n.title||id)+' '+(isBoard?'画板':'素材')+' '+e.message);}
+              } catch(e) {imageFailed=true; mediaErrors[mapKey]=e.message;}
             }
             const flushAssets=async()=>{
               self.assertSession(sessionEpoch);
@@ -2305,8 +2413,8 @@ module.exports = class FeishuStudy extends Plugin {
               }
             };
             self.assertSession(sessionEpoch);
-            const rendered=render(blocks,doc,images,docMap);
-            issues.push(...rendered.warnings.map(w=>(n.title||id)+'：'+w));
+            const rendered=render(blocks,doc,images,docMap,mediaErrors);
+            issues.push(...rendered.warnings.map(w=>itemLabel+'：'+w));
 
             const content=rendered.text;
             const shouldReplace=local=>{
@@ -2328,7 +2436,7 @@ module.exports = class FeishuStudy extends Plugin {
               } else if(rendered.warnings.length) status='将新建，含占位或警告';
               plan.push(status+' · '+file+' · '+blocks.length+' 块，'+Object.keys(images).length+' 个素材');
             } else if (existing) {
-              if (imageFailed || rendered.warnings.length) { skipped++; issues.push((n.title||id)+'：转换有警告，为保护现有笔记而跳过更新'); }
+              if (imageFailed || rendered.warnings.length) { skipped++; issues.push(itemLabel+'：转换有警告，为保护现有笔记而跳过更新'); }
               else {
                 const prior=await self.app.vault.read(existing);
                 if(prior===content) {
@@ -2343,7 +2451,7 @@ module.exports = class FeishuStudy extends Plugin {
                   if(restoredAssets) updated++; else skipped++;
                 } else if (!shouldReplace(prior)) {
                   skipped++;
-                  issues.push((n.title||id)+(self.settings.importedHashes[file]?' 本地已修改，跳过':' 已有本地文件且内容不同，未覆盖'));
+                  issues.push(itemLabel+(self.settings.importedHashes[file]?' 本地已修改，跳过':' 已有本地文件且内容不同，未覆盖'));
                   conflicts.push({kind:'docx',file,existing,localTime:Number(existing?.stat?.mtime)||0,remoteTime:Number.isFinite(remoteTime)?remoteTime:0,content,hash:digest(content),nodeId:id,flushAssets,sessionEpoch});
                 } else {
                   await flushAssets();
@@ -2351,7 +2459,7 @@ module.exports = class FeishuStudy extends Plugin {
                   let conflict=false, changed=false;
                   await self.app.vault.process(existing, current=>{ if(current!==prior) {conflict=true;return current;} changed=current!==content; return content; });
                   self.assertSession(sessionEpoch);
-                  if(conflict) {skipped++;issues.push((n.title||id)+'：本地内容已修改，未覆盖');}
+                  if(conflict) {skipped++;issues.push(itemLabel+'：本地内容已修改，未覆盖');}
                   else {self.settings.importedHashes[file]=digest(content);self.settings.importedNodes[file]=id;if(remoteTime>0) self.settings.remoteTimes[file]=remoteTime;await self.saveData(self.settings); if(changed) updated++; else skipped++;}
                 }
               }
@@ -2363,7 +2471,7 @@ module.exports = class FeishuStudy extends Plugin {
               self.assertSession(sessionEpoch);
               self.settings.importedHashes[file]=digest(content); self.settings.importedNodes[file]=id; if(remoteTime>0) self.settings.remoteTimes[file]=remoteTime; await self.saveData(self.settings);
             }
-          } catch(e) {issues.push((n.title||id)+'：'+e.message);}
+          } catch(e) {issues.push(itemLabel+'：'+e.message);}
         } else if (n.obj_type === 'file') {
           try {
             const guessedExt=/\.(pdf|txt|csv|xlsx|docx|pptx|zip|mp3|mp4|wav|m4a|png|jpe?g|gif|webp)$/i.exec(n.title||'')?.[1].toLowerCase();
@@ -2407,7 +2515,7 @@ module.exports = class FeishuStudy extends Plugin {
               const localHash=digest(new Uint8Array(await self.app.vault.readBinary(existing)));
               if (!shouldReplaceBin(localHash)) {
                 skipped++;
-                issues.push((n.title||id)+' 本地文件已修改，跳过');
+                issues.push(itemLabel+' 本地文件已修改，跳过');
                 conflicts.push({kind:'file',file:targetFile,existing,localTime:Number(existing?.stat?.mtime)||0,remoteTime:Number.isFinite(remoteTime)?remoteTime:0,bytes:downloaded.bytes,hash,nodeId:id,sessionEpoch});
               } else if (localHash===hash) {
                 let metaChanged=false;
@@ -2429,21 +2537,122 @@ module.exports = class FeishuStudy extends Plugin {
               self.assertSession(sessionEpoch);
               self.settings.importedHashes[targetFile]=hash; self.settings.importedNodes[targetFile]=id; if(remoteTime>0) self.settings.remoteTimes[targetFile]=remoteTime; await self.saveData(self.settings);
             }
-          } catch(e) {issues.push((n.title||id)+' 文件：'+e.message);}
+          } catch(e) {issues.push(itemLabel+' 文件：'+e.message);}
+        } else if (n.obj_type === 'sheet') {
+          const file=normalizePath(dir+'/'+base+'.md');
+          try {
+            const existing=self.app.vault.getAbstractFileByPath(file);
+            const trackedNode=self.settings.importedNodes?.[file];
+            if (existing && trackedNode && trackedNode !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
+            const remoteTime=Number(n.obj_edit_time)*1000;
+            const oldRemote=Number(self.settings.remoteTimes[file]);
+            if (!dry && existing && self.settings.fastSkip !== false && Number.isFinite(remoteTime) && remoteTime>0 && Number.isFinite(oldRemote) && oldRemote>0 && remoteTime===oldRemote) {
+              const localText=await self.app.vault.read(existing);
+              if (digest(localText)===self.settings.importedHashes[file]) { skipped++; return; }
+            }
+            const book=validId(n.obj_token);
+            const {sheets}=await api.get('/sheets/v3/spreadsheets/'+book+'/sheets/query');
+            if (!sheets?.length) throw Error('电子表格没有工作表');
+            const parts=[], warnings=[];
+            for (const sh of sheets) {
+              try {
+                const fn=await readSheet(api,{token:book+'_'+sh.sheet_id,sheet_id:sh.sheet_id},[]);
+                if (sheets.length>1) parts.push('## '+(sh.title||sh.sheet_id)+'\n\n');
+                parts.push(fn({},warnings));
+              } catch(e) { warnings.push((sh.title||sh.sheet_id)+'：'+e.message); }
+            }
+            if (warnings.length) issues.push(...warnings.map(w=>itemLabel+'：'+w));
+            const content=parts.join('');
+            if (dry) {
+              plan.push((existing?'将检查（表格）':'将新建（表格）')+' · '+file+' · '+sheets.length+' 个工作表');
+            } else if (existing) {
+              const prior=await self.app.vault.read(existing);
+              if (prior===content) {
+                const h=digest(content);
+                if (self.settings.importedHashes[file]!==h || !self.settings.importedNodes[file] || (remoteTime>0 && remoteTime!==oldRemote)) {
+                  self.settings.importedHashes[file]=h; self.settings.importedNodes[file]=id; if(remoteTime>0) self.settings.remoteTimes[file]=remoteTime; await self.saveData(self.settings);
+                }
+                skipped++;
+              } else if (self.settings.conflictPolicy==='remote' || digest(prior)===self.settings.importedHashes[file]) {
+                self.assertSession(sessionEpoch);
+                await self.app.vault.process(existing, ()=>content);
+                self.settings.importedHashes[file]=digest(content); self.settings.importedNodes[file]=id; if(remoteTime>0) self.settings.remoteTimes[file]=remoteTime; await self.saveData(self.settings);
+                updated++;
+              } else {
+                skipped++;
+                issues.push(itemLabel+' 本地已修改，跳过');
+                conflicts.push({kind:'docx',file,existing,localTime:Number(existing?.stat?.mtime)||0,remoteTime:Number.isFinite(remoteTime)?remoteTime:0,content,hash:digest(content),nodeId:id,sessionEpoch});
+              }
+            } else {
+              await self.ensureDir(dir);
+              self.assertSession(sessionEpoch);
+              await self.app.vault.create(file,content); created++;
+              self.settings.importedHashes[file]=digest(content); self.settings.importedNodes[file]=id; if(remoteTime>0) self.settings.remoteTimes[file]=remoteTime; await self.saveData(self.settings);
+            }
+          } catch(e) { issues.push(itemLabel+' 表格：'+e.message); }
+        } else if (n.obj_type === 'slides') {
+          try {
+            const targetFile=normalizePath(dir+'/'+base+'.pdf');
+            const remoteTime=Number(n.obj_edit_time)*1000;
+            const existing=self.app.vault.getAbstractFileByPath(targetFile);
+            const oldRemote=Number(self.settings.remoteTimes[targetFile]);
+            const trackedBin=self.settings.importedNodes?.[targetFile];
+            if (existing && trackedBin && trackedBin !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
+            if (!dry && existing && self.settings.importedHashes[targetFile] && self.settings.fastSkip !== false && Number.isFinite(remoteTime) && remoteTime>0 && Number.isFinite(oldRemote) && oldRemote>0 && remoteTime===oldRemote) {
+              skipped++; return;
+            }
+            if (dry) {
+              plan.push((existing?'将检查（幻灯片 PDF）':'将导出（幻灯片 PDF）')+' · '+targetFile);
+            } else {
+              const exported=await api.exportSlide(n.obj_token,'pdf',assetLimit.bytes,self.getSlideTimeoutSec());
+              self.assertSession(sessionEpoch);
+              const hash=digest(new Uint8Array(exported.bytes));
+              if (existing) {
+                const localHash=digest(new Uint8Array(await self.app.vault.readBinary(existing)));
+                if (localHash===hash) {
+                  if (self.settings.importedHashes[targetFile]!==hash || !self.settings.importedNodes[targetFile] || (remoteTime>0 && remoteTime!==oldRemote)) {
+                    self.settings.importedHashes[targetFile]=hash; self.settings.importedNodes[targetFile]=id; if(remoteTime>0) self.settings.remoteTimes[targetFile]=remoteTime; await self.saveData(self.settings);
+                  }
+                  skipped++;
+                } else if (self.settings.conflictPolicy==='remote' || localHash===self.settings.importedHashes[targetFile]) {
+                  await self.app.vault.modifyBinary(existing,exported.bytes);
+                  self.settings.importedHashes[targetFile]=hash; self.settings.importedNodes[targetFile]=id; if(remoteTime>0) self.settings.remoteTimes[targetFile]=remoteTime; await self.saveData(self.settings);
+                  updated++;
+                } else {
+                  skipped++;
+                  issues.push(itemLabel+' 本地文件已修改，跳过');
+                  conflicts.push({kind:'file',file:targetFile,existing,localTime:Number(existing?.stat?.mtime)||0,remoteTime:Number.isFinite(remoteTime)?remoteTime:0,bytes:exported.bytes,hash,nodeId:id,sessionEpoch});
+                }
+              } else {
+                await self.ensureDir(dir);
+                self.assertSession(sessionEpoch);
+                await self.app.vault.createBinary(targetFile,exported.bytes); created++;
+                self.settings.importedHashes[targetFile]=hash; self.settings.importedNodes[targetFile]=id; if(remoteTime>0) self.settings.remoteTimes[targetFile]=remoteTime; await self.saveData(self.settings);
+              }
+            }
+          } catch(e) { issues.push(itemLabel+' 幻灯片：'+e.message); }
         } else {
-          issues.push((n.title||id)+'：暂不支持类型 '+n.obj_type);
+          issues.push(itemLabel+'：暂不支持类型 '+n.obj_type);
         }
       });
       this.setSyncStatus('');
       if(dry) {
+        let dryReport='';
+        if (issues.length) {
+          const reportDir='Feishu-Sync-Reports';
+          await this.ensureDir(reportDir);
+          dryReport=normalizePath(reportDir+'/预检报告-'+formatReportTime()+'.md');
+          await this.app.vault.create(dryReport,formatReportMarkdown('飞书预检报告',issues));
+        }
         const title=(targets.length===1?targets[0].label:targets.length+' 个知识库')+' 预检结果';
         new ResultModal(this.app,{
           title,
-          subtitle:'仅在内存读取，未写入任何文件。',
+          subtitle:'仅在内存读取，未写入任何笔记文件。',
           dirs:targets.map(t=>t.dest),
           stats:[{label:'节点',value:traversed.size},{label:'文件',value:plan.length,tone:'accent'},{label:'提示 / 警告',value:issues.length,tone:issues.length?'error':''}],
           issues,
-          items:plan
+          items:plan,
+          report:dryReport
         }).open();
         return;
       }
@@ -2455,7 +2664,7 @@ module.exports = class FeishuStudy extends Plugin {
         const reportDir='Feishu-Sync-Reports';
         await this.ensureDir(reportDir);
         reportPath=normalizePath(reportDir+'/导入报告-'+formatReportTime()+'.md');
-        await this.app.vault.create(reportPath,'# 飞书导入报告\n\n'+issues.map(x=>'- '+x.replace(/\n/g,' ')).join('\n')+'\n');
+        await this.app.vault.create(reportPath,formatReportMarkdown('飞书导入报告',issues));
       }
       if (silent) {
         if (created || updated || issues.length) {
@@ -2689,6 +2898,10 @@ class Settings extends PluginSettingTab {
     new Setting(el).setName('附件大小限制（MiB）').setDesc('单个图片或附件的下载上限（1–500 MiB，默认 25）。超过上限会跳过并记录在报告中。').addText(t=>t.setPlaceholder('25').setValue(String(this.plugin.getAssetLimit().mb)).onChange(async v=>{
       const n=Number(v.trim());
       if(Number.isFinite(n)&&n>=1&&n<=500){ s.maxAssetMB=Math.round(n); await this.plugin.saveData(s); }
+    }));
+    new Setting(el).setName('导出任务超时（秒）').setDesc('单个云文档/幻灯片异步导出任务的最长等待时间（30–600 秒，默认 90）。文件较大时可适当调大。').addText(t=>t.setPlaceholder('90').setValue(String(this.plugin.getSlideTimeoutSec())).onChange(async v=>{
+      const n=Number(v.trim());
+      if(Number.isFinite(n)&&n>=30&&n<=600){ s.slideExportTimeoutSec=Math.round(n); await this.plugin.saveData(s); }
     }));
   }
 }

@@ -50,7 +50,7 @@ const before=writes;await plugin.runImport();assert.equal(writes,before+1);
 notes[0].text='local'; value='second'; await plugin.runImport();
 assert.equal(notes[0].text,'local');assert(notes[1].text.includes('second'));
 warn=true;value='third';await plugin.runImport();assert(notes[1].text.includes('second'));
-let count=writes;await plugin.runImport(true);assert.equal(writes,count);
+let count=writes;await plugin.runImport(true);assert.equal(writes,count+1);
 warn=false;
 plugin.settings.conflictPolicy='newest';
 notes[0].stat={mtime:150000};
