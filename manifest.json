@@ -4,6 +4,7 @@
   "version": "0.9.6",
   "minAppVersion": "1.11.4",
   "description": "Manually sync selected Feishu knowledge spaces into Obsidian folders.",
-  "author": "Personal plugin",
+  "author": "mio0721",
+  "authorUrl": "https://github.com/mio0721",
   "isDesktopOnly": true
 }

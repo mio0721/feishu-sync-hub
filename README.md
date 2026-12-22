@@ -1,38 +1,64 @@
-# Feishu Sync Hub 0.9.6
+# Feishu Sync Hub
 
-将飞书知识库同步到 Obsidian 本地目录，支持**多账号扫码登录**、**账号级只读/可读写双层保护锁**、**单篇推送**以及 **整库批量推送到飞书（支持自动新建知识库与保留目录层级）**。
+[English](#english) | [中文](#中文)
 
-## 安装与升级
-- 将 `main.js` 和 `manifest.json` 放入 `.obsidian/plugins/feishu-sync-hub/` 目录（升级时保留 `data.json` 和原密钥），重启并启用插件。`test.js` 仅供开发时用 Node 运行。
+---
 
-## 连接飞书（扫码一键配置）
+## English
 
-无需进入飞书开放平台，也无需把机器人逐个添加到知识库：
-1. 在插件设置中点击 **「扫码连接」**（或 **「+ 添加飞书账号」**）。
-2. 按提示完成两步扫码：① 创建个人应用（可选「仅只读」或「可读写」）；② OAuth 用户身份授权。
-3. 连接成功后自动获取你有权访问的知识库列表，勾选需要同步的知识库并设置本地保存目录即可。
-4. 敏感凭据（`App Secret`、`user_access_token`、`refresh_token`）均保存在 Obsidian `SecretStorage` 中，到期前自动续期；支持多账号同时在线与自由切换（不同账号的同步记录自动隔离）。
+**Feishu Sync Hub** is a zero-dependency Obsidian desktop plugin for syncing Feishu Wiki spaces with your local Obsidian vault. It features **one-click QR code login (no manual Feishu Developer Console setup)**, **multi-account management**, **per-account read-only / read-write safety locks**, **incremental download sync**, and **folder-level batch push to Feishu**.
 
-## 功能与限制
-- **单向增量同步**：默认按飞书修改时间跳过未变动文档/文件（省流量），若本地引用的 `_assets` 素材缺失会自动补拉；完整预检始终执行全量只读检查。
-- **安全保护**：默认保护本地修改（可选按修改时间覆盖或云端优先），冲突可在弹窗内逐条选择「保留本地 / 使用云端 / 两者都保留」；同时校验飞书节点 ID 与账号隔离，禁止多个知识库共用或嵌套保存目录。
-- **内容支持**：新版文档、YAML Frontmatter 自动整理、LaTeX 公式、列表、引用、带语言高亮的代码块、普通表格、嵌入电子表格、飞书画板导出（自动裁边与暗色适配）、站内 `@文档` 自动转 Obsidian 双链 `[[...]]`，以及目录树文件节点与正文附件（单个素材上限可在设置中调整为 1–500 MiB）。
-- **暂不支持**：复杂合并表格、多维表格、思维笔记、旧版文档。异常与冲突会弹窗汇总，并在库根目录 `Feishu-Sync-Reports/` 下生成导入报告。
+### Features
+- **Zero-Config QR Login**: Automatically creates a personal Feishu app with minimal scopes and signs in via OAuth 2.0 Device Flow—no manual App ID/Secret copying, no local callback port, and no need to add bots to every wiki space.
+- **Multi-Account & Safety Locks**: Stay signed in to multiple Feishu accounts simultaneously with isolated sync records and encrypted credential storage via Obsidian `SecretStorage`. Choose **Read-Only** or **Read-Write** per account; write-enabled accounts are locked by default and auto-relock on restart.
+- **Incremental Download (Feishu → Obsidian)**: Skips unchanged docs/files by edit time, auto-restores missing `_assets`, supports 3-way concurrency with automatic QPS (`99991400`) backoff, local-edit protection, and interactive conflict resolution (`Keep Local` / `Use Remote` / `Keep Both`).
+- **Rich Content Support**: New-gen Feishu docs, YAML Frontmatter normalization, inline & display LaTeX math, lists, todos, callouts, syntax-highlighted code blocks, regular & embedded spreadsheets, Feishu whiteboards (auto-trimmed PNG + dark-mode adaptation), in-vault `@doc` → `[[wikilink]]`, and file nodes/attachments.
+- **Upload & Batch Migration (Obsidian → Feishu)**: Create new wiki spaces directly, push single notes or entire folders while preserving directory hierarchy (including Folder Notes), with centered display math, native tables, local `_assets` image upload, and crash-safe resume.
 
-## 在空白账号 B 中新建知识库
+### Installation
+1. Download `main.js` and `manifest.json` from the latest [GitHub Release](https://github.com/mio0721/feishu-sync-hub/releases) (or unzip `feishu-sync-hub-*.zip`).
+2. Place them in `<YourVault>/.obsidian/plugins/feishu-sync-hub/`.
+3. Restart Obsidian and enable **Feishu Sync Hub** in **Settings → Community plugins**.
 
-在快速连接中选中 B，确认它已获得读写授权并解锁写入。在「知识库 → 管理」中核对账号，输入名称并点击「新建知识库」。新库默认不勾选下载同步。
+### Quick Start
+1. Open **Settings → Feishu Sync Hub** and click **扫码连接 (QR Connect)**.
+2. Choose **Read-Only** (for source accounts) or **Read-Write** (for upload targets), then complete the two-step QR confirmation.
+3. Click the refresh icon to fetch your wiki spaces, toggle the spaces you want to sync, and click **只读预检 (Dry-Run)** or **立即同步 (Sync Now)**.
+4. To push local notes to a Read-Write account, unlock its write lock (`🔓`), then use **批量推送 (Batch Push)** or run `Push active note to Feishu` from the Command Palette.
 
-若提示已创建但列表未更新，只需在 B 下点击刷新图标。如果请求超时或未返回知识库 ID，请先到飞书核实，避免重复建库。插件不会自动重试建库请求。
+### Development & Testing
+```bash
+node test.js
+```
 
-## 将 A 的本地笔记推送到 B
+---
 
-保持 A 只读。用独立应用连接可读写账号 B，获取知识库列表并解锁 B。打开本地笔记，运行「推送当前笔记到飞书（新建文档）」，确认账号，手动选择目标知识库后提交。切换目标账号会清空知识库选择。
+## 中文
 
-每次推送都在目标知识库根目录新建文档，不更新已有文档，支持单独成行的 `![图片](./_assets/文件名.png)` 和表格内同格式图片，不上传通用附件。写入失败不会自动重试。若提示结果不确定，先到目标库检查，避免重复创建。重新上锁会阻止后续批次，无法撤回已发出的请求。重启插件或续期后发现缺少写权限时会重新上锁。
+**Feishu Sync Hub** 是一款零外部依赖的 Obsidian 桌面端插件，用于将飞书知识库与 Obsidian 本地仓库同步。支持 **免配置扫码登录**、**多账号同时在线**、**账号级只读/可读写双层保护锁**、**受控并发增量下载** 以及 **整库批量推送到飞书**。
 
-## 批量迁移与恢复
+### 核心特性
+- **免配置扫码连接**：内置本地二维码，两步扫码自动创建最小权限个人应用并完成 OAuth Device Flow 授权，无需进入飞书开放平台、无需本地回调端口、无需逐个将机器人加入知识库。
+- **多账号与双层安全锁**：支持同时登录多个飞书账号，所有敏感凭据均存于 Obsidian 加密 `SecretStorage`（不落明文 `data.json`），不同账号的同步记录严格隔离。支持为每个账号单独选择「仅只读」或「可读写」，可读写账号默认上锁且重启后自动恢复锁定。
+- **并发增量下载（飞书 → Obsidian）**：3 并发拉取文档并内置飞书 `99991400` 频控自动退避重试；按修改时间跳过未变动文档，缺失 `_assets` 自动补拉；默认保护本地修改，冲突可在弹窗内逐条选择「保留本地 / 使用云端 / 两者都保留」。
+- **丰富内容支持**：新版文档、YAML Frontmatter 自动整理、行内/独立 LaTeX 公式、列表与待办、引用、代码高亮、普通表格与嵌入电子表格、飞书画板导出（自动裁边与暗色适配）、站内 `@文档` 自动转 Obsidian 双链 `[[...]]`，以及目录树文件节点与正文附件。
+- **单篇推送与整库迁移（Obsidian → 飞书）**：支持在已解锁的可读写账号下直接新建知识库、单篇或整库批量推送（自动保留目录层级与 Folder Notes），支持居中公式块、原生表格（4 并发写入）、本地 `_assets` 图片上传与断点续传/缺图补传。
 
-在已解锁的目标账号中点击知识库栏的「批量推送」（或通过命令面板运行「批量推送本地目录到飞书」）。重试时选择原目录和已创建的目标库，不要再次新建知识库。节点创建后立即保存 ID。若正文中断，仅在可确认原页面没有子块时重写。对已有内容或状态不明的页面保留原文，需人工核对。
+### 安装与升级
+1. 从 [GitHub Releases](https://github.com/mio0721/feishu-sync-hub/releases) 下载 `main.js` 和 `manifest.json`（或解压 `feishu-sync-hub-*.zip`）。
+2. 放入 `<你的仓库>/.obsidian/plugins/feishu-sync-hub/`（升级时保留 `data.json` 和原密钥）。
+3. 重启 Obsidian，在 **设置 → 第三方插件** 中启用 **Feishu Sync Hub**。
 
-v0.9.5 起，批量迁移的缺图记录包含远端图片块位置。补好本地图片后重新运行同一任务，插件仅尝试填充可确认仍为空的原图片块。旧版缺图记录没有位置，需手动处理。单篇推送仅提示缺图，不支持原位补传。
+### 快速上手
+1. 打开 **设置 → Feishu Sync Hub**，点击 **「扫码连接」**。
+2. 选择权限模式（来源账号建议保持 **「仅只读」**，需要上传的账号选择 **「可读写」**），按弹窗提示完成两步扫码。
+3. 点击刷新图标获取知识库列表，开启需要同步的知识库开关并设置本地目录，点击 **「只读预检」** 或 **「立即同步」**。
+4. 如需将本地目录推送到飞书，先解锁目标可读写账号的写入保护锁（`🔓 允许写入`），再点击知识库栏的 **「批量推送」**（或在命令面板运行单篇推送）。
+
+### 离线测试
+```bash
+node test.js
+```
+
+## License
+[MIT](./LICENSE)
