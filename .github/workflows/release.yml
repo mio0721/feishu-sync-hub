@@ -1,0 +1,52 @@
+name: Release Obsidian Plugin
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run offline tests
+        run: node test.js
+
+      - name: Prepare release assets
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./manifest.json').version")
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${VERSION}"
+          elif [ "${TAG}" != "${VERSION}" ]; then
+            echo "Tag (${TAG}) does not match manifest.json version (${VERSION})"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          mkdir -p dist/feishu-sync-hub
+          cp main.js manifest.json dist/feishu-sync-hub/
+          (cd dist && zip -r "../feishu-sync-hub-${TAG}.zip" feishu-sync-hub)
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            main.js
+            manifest.json
+            feishu-sync-hub-${{ steps.meta.outputs.tag }}.zip

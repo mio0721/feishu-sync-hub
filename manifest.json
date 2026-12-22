@@ -1,0 +1,9 @@
+{
+  "id": "feishu-sync-hub",
+  "name": "Feishu Sync Hub",
+  "version": "0.9.6",
+  "minAppVersion": "1.11.4",
+  "description": "Manually sync selected Feishu knowledge spaces into Obsidian folders.",
+  "author": "Personal plugin",
+  "isDesktopOnly": true
+}
