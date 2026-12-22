@@ -2258,7 +2258,6 @@ module.exports = class FeishuStudy extends Plugin {
           const file=normalizePath(dir+'/'+base+'.md');
           try {
             const existing=self.app.vault.getAbstractFileByPath(file);
-            if (existing && !self.settings.importedHashes[file]) { skipped++; throw Error('已有文件未受插件跟踪，未覆盖'); }
             const trackedNode=self.settings.importedNodes?.[file];
             if (existing && trackedNode && trackedNode !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
             const remoteTime=Number(n.obj_edit_time)*1000;
@@ -2312,6 +2311,7 @@ module.exports = class FeishuStudy extends Plugin {
             const content=rendered.text;
             const shouldReplace=local=>{
               if(self.settings.conflictPolicy==='remote') return true;
+              if(!self.settings.importedHashes[file]) return false;
               if(digest(local)===self.settings.importedHashes[file]) return true;
               if(self.settings.conflictPolicy!=='newest') return false;
               const mtime=Number(existing?.stat?.mtime);
@@ -2322,26 +2322,29 @@ module.exports = class FeishuStudy extends Plugin {
               if(existing) {
                 const local=await self.app.vault.read(existing);
                 if(imageFailed||rendered.warnings.length) status='转换警告，跳过';
-                else if(!shouldReplace(local)) status='本地修改或时间不明确，跳过';
-                else status=local===content?'无变化':'将更新';
+                else if(local===content) status=self.settings.importedHashes[file]?'无变化':'内容一致，将自动纳入索引';
+                else if(!shouldReplace(local)) status='本地修改或未跟踪，跳过';
+                else status='将更新';
               } else if(rendered.warnings.length) status='将新建，含占位或警告';
               plan.push(status+' · '+file+' · '+blocks.length+' 块，'+Object.keys(images).length+' 个素材');
             } else if (existing) {
               if (imageFailed || rendered.warnings.length) { skipped++; issues.push((n.title||id)+'：转换有警告，为保护现有笔记而跳过更新'); }
               else {
                 const prior=await self.app.vault.read(existing);
-                if (!shouldReplace(prior)) {
-                  skipped++;
-                  issues.push((n.title||id)+' 本地已修改，跳过');
-                  conflicts.push({kind:'docx',file,existing,localTime:Number(existing?.stat?.mtime)||0,remoteTime:Number.isFinite(remoteTime)?remoteTime:0,content,hash:digest(content),nodeId:id,flushAssets,sessionEpoch});
-                } else if(prior===content) {
+                if(prior===content) {
                   let restoredAssets=false;
                   if(pendingAssets.length) { await flushAssets(); restoredAssets=true; }
                   let metaChanged=false;
+                  const h=digest(content);
+                  if(self.settings.importedHashes[file]!==h) {self.settings.importedHashes[file]=h; metaChanged=true;}
                   if(remoteTime>0 && remoteTime!==oldRemote) {self.settings.remoteTimes[file]=remoteTime; metaChanged=true;}
                   if(!self.settings.importedNodes[file]) {self.settings.importedNodes[file]=id; metaChanged=true;}
                   if(metaChanged) await self.saveData(self.settings);
                   if(restoredAssets) updated++; else skipped++;
+                } else if (!shouldReplace(prior)) {
+                  skipped++;
+                  issues.push((n.title||id)+(self.settings.importedHashes[file]?' 本地已修改，跳过':' 已有本地文件且内容不同，未覆盖'));
+                  conflicts.push({kind:'docx',file,existing,localTime:Number(existing?.stat?.mtime)||0,remoteTime:Number.isFinite(remoteTime)?remoteTime:0,content,hash:digest(content),nodeId:id,flushAssets,sessionEpoch});
                 } else {
                   await flushAssets();
                   self.assertSession(sessionEpoch);

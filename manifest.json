@@ -1,7 +1,7 @@
 {
   "id": "feishu-sync-hub",
   "name": "Feishu Sync Hub",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "minAppVersion": "1.11.4",
   "description": "Sync Feishu Wiki spaces with local folders via QR login, multi-account management, and batch push.",
   "author": "mio0721",
