@@ -2,7 +2,7 @@ const assert=require('node:assert/strict'), M=require('module'), load=M._load;
 const files=new Map(), output=[];
 let writes=0, response;
 const elMock=()=>({style:{},empty(){},setText(){},createEl:(_,p)=>{if(p?.text)output.push(p.text);return elMock();},createDiv:()=>elMock(),addEventListener(){}});
-const mock={Plugin:class{},PluginSettingTab:class{},Modal:class{
+const mock={Plugin:class{},PluginSettingTab:class{},Menu:class{addItem(){return this;}addSeparator(){return this;}showAtPosition(){}},Modal:class{
   contentEl=elMock(); open(){if(this.onOpen)this.onOpen();} close(){}
 },Notice:class{constructor(text){output.push(text)}},normalizePath:x=>x,requestUrl:async o=>response(o)};
 M._load=function(k,...rest){return k==='obsidian'?mock:load.call(this,k,...rest)};
@@ -447,7 +447,7 @@ const fakeApi={
   pages:async()=>remote,
   post:async(path,body)=>{
     if(path.endsWith('/nodes')){
-      const node={node_token:'n'+remote.length,obj_token:'d'+remote.length};
+      const node={node_token:'n'+remote.length,obj_token:'d'+remote.length,obj_type:'docx',title:body?.title||''};
       remote.push(node); return {node};
     }
     docWrites++;

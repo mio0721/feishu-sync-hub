@@ -8,11 +8,17 @@
   animation: fws-spin 1s linear infinite;
 }
 
-.vertical-tab-content .fws-settings .setting-item {
+.vertical-tab-content.fws-settings .setting-item,
+.vertical-tab-content .fws-settings .setting-item,
+.modal-content .fws-settings .setting-item,
+.fws-settings .setting-item {
   align-items: center;
 }
 
-.vertical-tab-content .fws-settings .setting-item-control {
+.vertical-tab-content.fws-settings .setting-item-control,
+.vertical-tab-content .fws-settings .setting-item-control,
+.modal-content .fws-settings .setting-item-control,
+.fws-settings .setting-item-control {
   align-self: center;
   align-items: center;
 }

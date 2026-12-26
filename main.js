@@ -1,4 +1,4 @@
-const { setIcon, Plugin, PluginSettingTab, Setting, SecretComponent, Notice, Modal, requestUrl, normalizePath } = require('obsidian');
+const { setIcon, Menu, Plugin, PluginSettingTab, Setting, SecretComponent, Notice, Modal, requestUrl, normalizePath } = require('obsidian');
 const { createHash } = require('crypto');
 const zlib = require('zlib');
 
@@ -28,7 +28,7 @@ function accountSecretId(accountId, kind) {
   const hash = digest(String(accountId || '')).slice(0, 12);
   return 'fws-acct-' + hash + '-' + suffix;
 }
-const DEFAULTS = { authMode: '', quickAuth: null, accounts: [], activeAccountId: '', sharedQuickAppId: '', appId: '', secretId: '', spaceId: '', spaceName: '', destDir: '', spaces: [], importedHashes: {}, importedNodes: {}, remoteTimes: {}, accountStates: {}, conflictPolicy: 'protect', maxAssetMB: 25, slideExportTimeoutSec: 90, fastSkip: true, autoSync: false, syncIntervalMin: 30, syncOnStartup: false, lastSyncTime: 0 };
+const DEFAULTS = { authMode: '', quickAuth: null, accounts: [], activeAccountId: '', sharedQuickAppId: '', appId: '', secretId: '', spaceId: '', spaceName: '', destDir: '', spaces: [], importedHashes: {}, importedNodes: {}, remoteTimes: {}, accountStates: {}, conflictPolicy: 'protect', pushConflictPolicy: 'protect', dirLayout: 'flat', spaceActionMode: 'download', maxAssetMB: 25, slideExportTimeoutSec: 90, fastSkip: true, autoSync: false, syncIntervalMin: 30, syncOnStartup: false, lastSyncTime: 0 };
 async function runPool(items, limit, worker) {
   const list = Array.from(items || []);
   if (!list.length) return;
@@ -323,16 +323,43 @@ function render(blocks, root, imageMap = {}, docMap = null, mediaErrors = {}) {
   return { text, warnings };
 }
 
-async function readRequest(opts) {
-  for(let i=0;;i++){
-    const r=await requestUrl({...opts,throw:false});
-    let rateLimited = [429,500,502,503,504].includes(r.status);
-    if (!rateLimited && r.status === 400) {
-      try { if (r.json?.code === 99991400) rateLimited = true; } catch (_) {}
-    }
-    if(i>=4 || !rateLimited) return r;
-    await new Promise(resolve=>setTimeout(resolve, 1000 * Math.pow(2, i)));
+let _writeChain = Promise.resolve();
+let _lastWriteTs = 0;
+async function paceWrite(minGapMs = 260) {
+  const prev = _writeChain;
+  let release;
+  _writeChain = new Promise(r => { release = r; });
+  await prev;
+  try {
+    const wait = _lastWriteTs + minGapMs - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    _lastWriteTs = Date.now();
+  } finally {
+    release();
   }
+}
+async function feishuRequest(opts, maxRetries = 5) {
+  const isWrite = opts.method && opts.method !== 'GET';
+  for (let i = 0; ; i++) {
+    if (isWrite) await paceWrite();
+    const r = await requestUrl({ ...opts, throw: false });
+    let rateLimited = [429, 502, 503, 504].includes(r.status);
+    if (!rateLimited && (r.status === 400 || r.status === 500)) {
+      try {
+        const code = r.json?.code;
+        if (code === 99991400 || code === 131009 || (r.status === 500 && !code)) rateLimited = true;
+      } catch (_) {
+        if (r.status === 500) rateLimited = true;
+      }
+    }
+    if (i >= maxRetries || !rateLimited) return r;
+    const baseMs = Math.min(5000, Math.round(700 * Math.pow(1.8, i)));
+    const jitter = Math.floor(Math.random() * 250);
+    await new Promise(resolve => setTimeout(resolve, baseMs + jitter));
+  }
+}
+async function readRequest(opts) {
+  return feishuRequest(opts, 4);
 }
 async function trimBoardImage(bytes, mime = 'image/png') {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return bytes;
@@ -412,8 +439,7 @@ class Api {
     return result;
   }
   async post(path, payload = {}) {
-    // A lost response can still mean the server committed this write.
-    const r = await requestUrl({
+    const r = await feishuRequest({
       url: API + path,
       method: 'POST',
       contentType: 'application/json',
@@ -424,7 +450,7 @@ class Api {
     return safeResponse(r, '写入飞书').data || {};
   }
   async patch(path, payload = {}) {
-    const r = await requestUrl({
+    const r = await feishuRequest({
       url: API + path,
       method: 'PATCH',
       contentType: 'application/json',
@@ -433,6 +459,17 @@ class Api {
       throw: false
     });
     return safeResponse(r, '更新飞书内容').data || {};
+  }
+  async del(path, payload = {}) {
+    const r = await feishuRequest({
+      url: API + path,
+      method: 'DELETE',
+      contentType: 'application/json',
+      headers: { Authorization: 'Bearer ' + this.token },
+      body: JSON.stringify(payload),
+      throw: false
+    });
+    return safeResponse(r, '清理飞书残缺块').data || {};
   }
   async uploadDocxImage(imageBlockId, fileName, bytes) {
     const boundary = '----fws' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -450,7 +487,7 @@ class Api {
     parts.push(enc('\r\n--' + boundary + '--\r\n'));
     const bodyBuf = Buffer.concat(parts);
     const bodyAb = bodyBuf.buffer.slice(bodyBuf.byteOffset, bodyBuf.byteOffset + bodyBuf.byteLength);
-    const r = await requestUrl({
+    const r = await feishuRequest({
       url: API + '/drive/v1/medias/upload_all',
       method: 'POST',
       contentType: 'multipart/form-data; boundary=' + boundary,
@@ -519,7 +556,10 @@ class Api {
 
 function safeResponse(response, stage) {
   let data;
-  try { data = response.json; } catch (_) { throw Error(stage+'失败（HTTP '+response.status+'，响应不是 JSON）'); }
+  try { data = response.json; } catch (_) {
+    if (response.status === 429) throw Error(stage+'失败（触发飞书接口限流 HTTP 429，退避重试后仍受限，请稍后再试）');
+    throw Error(stage+'失败（HTTP '+response.status+'，响应不是 JSON）');
+  }
   if (!data || response.status >= 400 || data.code !== 0) {
     const code = data && Number.isInteger(data.code) ? String(data.code) : '未知';
     const candidate = data && data.error && data.error.log_id;
@@ -1028,7 +1068,7 @@ async function writeFeishuBlocks(api, docId, blocks, checkWrite, onWritten, medi
             cellTasks.push({ text, cellId });
           }
         }
-        await runPool(cellTasks, 4, async ({ text, cellId }) => {
+        await runPool(cellTasks, 3, async ({ text, cellId }) => {
           const cellImg = text.trim().match(/^!\[[^\]]*\]\(\.\/(_assets\/[A-Za-z0-9._-]+)\)$/);
           if (cellImg && mediaCtx?.vault) {
             await imageAt(cellId, cellImg[1]);
@@ -1383,6 +1423,44 @@ function countTreeNodes(nodes) {
   for (const x of nodes || []) n += 1 + countTreeNodes(x.children);
   return n;
 }
+function listVaultChildFolders(folder) {
+  return (folder?.children || [])
+    .filter(c => Array.isArray(c.children) && c.name && !c.name.startsWith('.') && c.name !== '_assets' && c.name !== 'Feishu-Sync-Reports')
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+}
+function openCascadingFolderMenu(vault, anchorEl, currentPath, onSelect) {
+  const rootFolder = vault?.getRoot ? vault.getRoot() : null;
+  const topFolders = listVaultChildFolders(rootFolder);
+  if (!topFolders.length) {
+    new Notice('当前库下没有可选的文件夹');
+    return;
+  }
+  const menu = new Menu();
+  const buildItems = (targetMenu, folders, depth) => {
+    for (const folder of folders) {
+      const subFolders = depth < 5 ? listVaultChildFolders(folder) : [];
+      targetMenu.addItem(item => {
+        item.setTitle(folder.name).setIcon('folder');
+        if (currentPath === folder.path && typeof item.setChecked === 'function') item.setChecked(true);
+        if (subFolders.length && typeof item.setSubmenu === 'function') {
+          const sub = item.setSubmenu();
+          sub.addItem(selfItem => {
+            selfItem.setTitle('选择「' + folder.name + '」整个目录').setIcon('folder-check');
+            if (currentPath === folder.path && typeof selfItem.setChecked === 'function') selfItem.setChecked(true);
+            selfItem.onClick(() => onSelect(folder.path));
+          });
+          sub.addSeparator();
+          buildItems(sub, subFolders, depth + 1);
+        } else {
+          item.onClick(() => onSelect(folder.path));
+        }
+      });
+    }
+  };
+  buildItems(menu, topFolders, 0);
+  const rect = anchorEl.getBoundingClientRect();
+  menu.showAtPosition({ x: Math.round(rect.left), y: Math.round(rect.bottom + 4) });
+}
 
 class BatchPushModal extends Modal {
   constructor(app, plugin) { super(app); this.plugin = plugin; }
@@ -1400,13 +1478,10 @@ class BatchPushModal extends Modal {
     }
 
     const rootFolder = this.app.vault.getRoot ? this.app.vault.getRoot() : null;
-    const localFolders = (rootFolder?.children || [])
-      .filter(c => Array.isArray(c.children) && c.name && !c.name.startsWith('.') && c.name !== 'Feishu-Sync-Reports')
-      .map(c => c.path)
-      .sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    const topFolders = listVaultChildFolders(rootFolder);
 
-    if (!localFolders.length) {
-      el.createEl('p', { text: '当前 Obsidian 库根目录下没有可推送的文件夹。', attr: { style: 'color:var(--text-muted);font-size:13px;' } });
+    if (!topFolders.length) {
+      el.createEl('p', { text: '当前 Obsidian 库下没有可推送的文件夹。', attr: { style: 'color:var(--text-muted);font-size:13px;' } });
       const f = el.createDiv({ attr: { style: 'display:flex;justify-content:flex-end;margin-top:12px;' } });
       f.createEl('button', { text: '关闭' }).addEventListener('click', () => this.close());
       return;
@@ -1414,7 +1489,10 @@ class BatchPushModal extends Modal {
 
     let selectedDir = '';
     let selectedAcctId = writableAccounts.some(a => a.id === this.plugin.settings.activeAccountId) ? this.plugin.settings.activeAccountId : writableAccounts[0].id;
-    const suggestSpaceName = (dir) => String(dir || '').replace(/^(?:Feishu|[^-]+)-/, '') || dir;
+    const suggestSpaceName = (dir) => {
+      const seg = String(dir || '').split('/').pop() || '';
+      return seg.replace(/^(?:Feishu|[^-]+)-/, '') || seg;
+    };
     let newSpaceName = '';
     const pickDefaultSpace = (acctId, dir) => {
       if (!dir) return '__AUTO_CREATE__';
@@ -1435,19 +1513,22 @@ class BatchPushModal extends Modal {
         selectedSpaceId = '__AUTO_CREATE__';
       }
 
-      new Setting(form)
+      const dirSetting = new Setting(form)
         .setName('来源本地目录')
-        .setDesc('请明确选择要推送的本地文件夹（自动跳过 _assets）。')
-        .addDropdown(d => {
-          d.addOption('', '请选择本地目录');
-          for (const dir of localFolders) d.addOption(dir, dir);
-          d.setValue(selectedDir).onChange(v => {
-            selectedDir = v;
-            newSpaceName = suggestSpaceName(v);
-            selectedSpaceId = pickDefaultSpace(selectedAcctId, v);
-            renderForm();
-          });
+        .setDesc('点击展开多级目录菜单，悬停文件夹可向右展开下一级子目录。');
+      const pickerBtn = dirSetting.controlEl.createEl('button', {
+        cls: 'dropdown',
+        text: selectedDir || '选择本地目录…',
+        attr: { type: 'button', style: 'min-width:200px;text-align:left;padding-right:28px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }
+      });
+      pickerBtn.addEventListener('click', () => {
+        openCascadingFolderMenu(this.app.vault, pickerBtn, selectedDir, (picked) => {
+          selectedDir = picked;
+          newSpaceName = suggestSpaceName(selectedDir);
+          selectedSpaceId = pickDefaultSpace(selectedAcctId, selectedDir);
+          renderForm();
         });
+      });
 
       new Setting(form)
         .setName('目标账号')
@@ -1613,13 +1694,22 @@ module.exports = class FeishuStudy extends Plugin {
       new Confirm(this.app,targets,()=>this.runImport()).open();
     } catch(e){new Notice('配置有误：'+e.message,15000);}
   }
+  applyDirLayoutToSpaces() {
+    const prefix = this.getDefaultDestPrefix();
+    for (const sp of this.settings.spaces || []) {
+      if (!sp?.space_id) continue;
+      const tail = safeName(sp.name || sp.space_id);
+      sp.dest = prefix + tail;
+    }
+  }
   getDefaultDestPrefix() {
+    let base = 'Feishu';
     if (this.settings.authMode === 'quick') {
       const acct = this.getActiveAccount();
       const uname = (acct?.label || acct?.userName || '').trim();
-      if (uname && uname !== '飞书用户') return safeName(uname) + '-';
+      if (uname && uname !== '飞书用户') base = safeName(uname);
     }
-    return 'Feishu-';
+    return this.settings.dirLayout === 'grouped' ? (base + '/' + base + '-') : (base + '-');
   }
   normalizeSpaces() {
     const list=Array.isArray(this.settings.spaces)?this.settings.spaces:[];
@@ -1630,30 +1720,38 @@ module.exports = class FeishuStudy extends Plugin {
       this.settings.spaces=[{space_id:curId,name:curName||curId,dest:curDest||'Feishu-'+safeName(curName||curId),enabled:true}];
       return;
     }
-    this.settings.spaces=list.filter(x=>x&&x.space_id).map(x=>({
-      space_id:String(x.space_id).trim(),
-      name:String(x.name||x.space_id).trim()||String(x.space_id).trim(),
-      dest:String(x.dest||(x.space_id===curId&&curDest?curDest:this.getDefaultDestPrefix()+safeName(x.name||x.space_id))).trim(),
-      enabled:typeof x.enabled==='boolean'?x.enabled:x.space_id===curId,
-      manual:Boolean(x.manual)
-    }));
+    this.settings.spaces=list.filter(x=>x&&x.space_id).map(x=>{
+      const name = String(x.name||x.space_id).trim()||String(x.space_id).trim();
+      const dest = String(x.dest||(x.space_id===curId&&curDest?curDest:this.getDefaultDestPrefix()+safeName(name))).trim();
+      return {
+        space_id:String(x.space_id).trim(),
+        name,
+        dest,
+        pushSrc:String(x.pushSrc||'').trim(),
+        enabled:typeof x.enabled==='boolean'?x.enabled:x.space_id===curId,
+        manual:Boolean(x.manual)
+      };
+    });
   }
-  getTargets() {
+  getTargets(forPush = false) {
     if(!Array.isArray(this.settings.spaces) || !this.settings.spaces.length) this.normalizeSpaces();
     const enabled=this.settings.spaces.filter(x=>x.enabled);
     if(!enabled.length) throw Error('请先在插件设置中启用至少一个知识库');
     const seenDest=[];
     return enabled.map(x=>{
       const spaceId=validId(x.space_id);
-      const rawDest=(x.dest||'').trim().replace(/\\/g,'/').replace(/^\/+|\/+$/g,'');
-      if(!rawDest || rawDest.split('/').some(p=>!p||p==='.'||p==='..')) throw Error('知识库「'+x.name+'」的本地保存目录无效');
+      const chosenPath = forPush ? (x.pushSrc || x.dest || '') : (x.dest || '');
+      const rawDest=chosenPath.trim().replace(/\\/g,'/').replace(/^\/+|\/+$/g,'');
+      if(!rawDest || rawDest.split('/').some(p=>!p||p==='.'||p==='..')) throw Error('知识库「'+x.name+'」的本地'+(forPush?'推送来源':'保存')+'目录无效');
       const dest=normalizePath(rawDest);
-      const key=dest.toLowerCase();
-      for(const prev of seenDest) {
-        if(prev.key===key) throw Error('多个已启用的知识库不能共用同一目录：'+dest);
-        if(key.startsWith(prev.key+'/') || prev.key.startsWith(key+'/')) throw Error('多个已启用的知识库目录不能互相嵌套：'+prev.dest+' 与 '+dest);
+      if (!forPush) {
+        const key=dest.toLowerCase();
+        for(const prev of seenDest) {
+          if(prev.key===key) throw Error('多个已启用的知识库不能共用同一保存目录：'+dest);
+          if(key.startsWith(prev.key+'/') || prev.key.startsWith(key+'/')) throw Error('多个已启用的知识库保存目录不能互相嵌套：'+prev.dest+' 与 '+dest);
+        }
+        seenDest.push({key,dest});
       }
-      seenDest.push({key,dest});
       return {spaceId,dest,label:x.name||spaceId};
     });
   }
@@ -1684,12 +1782,13 @@ module.exports = class FeishuStudy extends Plugin {
         space_id: x.space_id,
         name,
         dest: old?.dest || (this.getDefaultDestPrefix() + safeName(name)),
+        pushSrc: old?.pushSrc || '',
         enabled: old ? old.enabled : false,
         manual: false
       });
     }
     for (const old of this.settings.spaces) {
-      if (!fetchedIds.has(old.space_id) && (old.manual || old.enabled)) merged.push(old);
+      if (!fetchedIds.has(old.space_id) && old.manual) merged.push(old);
     }
     this.settings.spaces = merged;
     await this.saveSettingsState();
@@ -2000,7 +2099,7 @@ module.exports = class FeishuStudy extends Plugin {
       this.creatingSpace = false;
     }
   }
-  async executeBatchPush({ localDir, targetAccountId, targetSpaceId, targetSpaceName, autoCreateSpace, newSpaceName }) {
+  async executeBatchPush({ localDir, targetAccountId, targetSpaceId, targetSpaceName, autoCreateSpace, newSpaceName, suppressModal = false }) {
     if (this.pushing) throw Error('已有推送任务正在进行中，请稍候');
     this.pushing = true;
     const sessionEpoch = this.authSessionId || 0;
@@ -2045,17 +2144,26 @@ module.exports = class FeishuStudy extends Plugin {
 
       const bucket = this.settings.accountStates[targetAccountId] || (this.settings.accountStates[targetAccountId] = { importedHashes: {}, importedNodes: {}, remoteTimes: {}, spaces: [], lastSyncTime: 0 });
       bucket.pushedNodes = bucket.pushedNodes || {};
-      const remoteTokens = new Set();
+      bucket.importedNodes = bucket.importedNodes || {};
+      bucket.importedHashes = bucket.importedHashes || {};
+      const remoteNodesByToken = new Map();
+      const remoteByParentTitle = new Map();
       if (!autoCreateSpace) {
         this.setSyncStatus('飞书批量推送：核对远端已有节点…');
         const scanRemote = async (parent) => {
           const list = await api.pages('/wiki/v2/spaces/' + validId(spaceId) + '/nodes', parent ? { parent_node_token: parent } : {});
+          const subParents = [];
           for (const rn of list) {
-            if (rn?.node_token && !remoteTokens.has(rn.node_token)) {
-              remoteTokens.add(rn.node_token);
-              if (rn.has_child) await scanRemote(rn.node_token);
+            if (rn?.node_token && !remoteNodesByToken.has(rn.node_token)) {
+              remoteNodesByToken.set(rn.node_token, rn);
+              if (rn.obj_type === 'docx' && rn.title) {
+                const ptKey = (parent || '') + '\0' + String(rn.title).trim().toLowerCase();
+                if (!remoteByParentTitle.has(ptKey)) remoteByParentTitle.set(ptKey, rn);
+              }
+              if (rn.has_child) subParents.push(rn.node_token);
             }
           }
+          if (subParents.length) await runPool(subParents, 4, sub => scanRemote(sub));
         };
         try {
           await scanRemote('');
@@ -2065,14 +2173,62 @@ module.exports = class FeishuStudy extends Plugin {
       }
 
       const self = this;
+      const parentLocks = new Map();
+      const createWikiNodeSerial = async (parentKey, payload) => {
+        const prevLock = parentLocks.get(parentKey) || Promise.resolve();
+        let release;
+        const nextLock = new Promise(r => { release = r; });
+        parentLocks.set(parentKey, prevLock.then(() => nextLock, () => nextLock));
+        await prevLock;
+        try {
+          checkWrite();
+          return await api.post('/wiki/v2/spaces/' + validId(spaceId) + '/nodes', payload);
+        } finally {
+          release();
+        }
+      };
+      let bodyActive = 0;
+      const bodyWaiters = [];
+      const runBodyTask = async (fn) => {
+        if (bodyActive >= 3) await new Promise(r => bodyWaiters.push(r));
+        bodyActive++;
+        try { return await fn(); }
+        finally {
+          bodyActive--;
+          const next = bodyWaiters.shift();
+          if (next) next();
+        }
+      };
+      let saveChain = Promise.resolve();
+      const serializedSave = () => {
+        saveChain = saveChain.then(() => self.saveData(self.settings));
+        return saveChain;
+      };
+
+      const normLocalRoot = normalizePath(localDir);
+      const toRelativeKey = (node) => {
+        if (node.file?.path) {
+          const p = normalizePath(node.file.path);
+          return p.startsWith(normLocalRoot + '/') ? p.slice(normLocalRoot.length + 1) : p;
+        }
+        const dp = normalizePath(node.dirPath || node.title);
+        const relDir = dp.startsWith(normLocalRoot + '/') ? dp.slice(normLocalRoot.length + 1) : dp;
+        return 'dir:' + relDir;
+      };
+
       const pushNodes = async (nodes, parentNodeToken) => {
+        const parentKey = parentNodeToken || '__root__';
         await runPool(nodes, 3, async (node) => {
           checkWrite();
           doneCount++;
           this.setSyncStatus('飞书推送 ' + doneCount + '/' + total + ' · ' + node.title.slice(0, 16));
-          const trackKey = node.file ? node.file.path : ('dir:' + (node.dirPath || node.title));
-          const mapKey = spaceId + '::' + trackKey;
-          const prev = bucket.pushedNodes[mapKey] || (bucket.pushedNodes[trackKey]?.spaceId === spaceId ? bucket.pushedNodes[trackKey] : null);
+          const relKey = toRelativeKey(node);
+          const legacyKey = node.file ? node.file.path : ('dir:' + (node.dirPath || node.title));
+          const mapKey = spaceId + '::' + relKey;
+          const legacyMapKey = spaceId + '::' + legacyKey;
+          const prev = bucket.pushedNodes[mapKey]
+            || bucket.pushedNodes[legacyMapKey]
+            || (bucket.pushedNodes[legacyKey]?.spaceId === spaceId ? bucket.pushedNodes[legacyKey] : null);
           let nodeToken = '', objToken = '';
           try {
             let md = '', mdHash = '';
@@ -2084,35 +2240,111 @@ module.exports = class FeishuStudy extends Plugin {
             const label = node.file?.path || node.title;
             const baseDir = node.file?.path.includes('/') ? node.file.path.slice(0,node.file.path.lastIndexOf('/')) : '';
             let record = prev;
-            if (prev?.status === 'pending' && !remoteTokens.has(prev.nodeToken)) {
-              throw Error('上次创建的节点暂不可见，已暂停重建，请刷新后核对');
+            if (!record && node.file?.path) {
+              // 1) Check if this local file was downloaded from this exact Feishu space node
+              const importedTok = bucket.importedNodes[normalizePath(node.file.path)];
+              const importedRemote = importedTok ? remoteNodesByToken.get(importedTok) : null;
+              if (importedRemote?.node_token && importedRemote?.obj_token) {
+                record = {
+                  spaceId,
+                  nodeToken: importedRemote.node_token,
+                  objToken: importedRemote.obj_token,
+                  hash: bucket.importedHashes[normalizePath(node.file.path)] || mdHash,
+                  status: 'completed',
+                  pushedAt: Date.now()
+                };
+                bucket.pushedNodes[mapKey] = record;
+                bucket.pushedNodes[legacyMapKey] = record;
+                await serializedSave();
+              }
             }
-            if (prev && remoteTokens.has(prev.nodeToken)) {
-              nodeToken = prev.nodeToken;
-              objToken = prev.objToken;
-              if (node.file && prev.hash !== mdHash) {
-                skippedCount++;
-                issues.push(label+'：本地内容有变更，已保留远端版本');
-              } else if (prev.status === 'pending') {
-                // A timed-out POST may already have committed. Only replay into an empty page.
-                const {block} = await api.get('/docx/v1/documents/'+validId(objToken)+'/blocks/'+validId(objToken));
-                if (!block || block.block_id !== objToken || !Array.isArray(block.children) || block.children.length) {
+            if (!record) {
+              // 2) Match existing remote wiki node at the same parent + title so we never create duplicate siblings
+              const ptKey = (parentNodeToken || '') + '\0' + String(node.title || '未命名').trim().toLowerCase();
+              const matchedRemote = remoteByParentTitle.get(ptKey);
+              if (matchedRemote?.node_token && matchedRemote?.obj_token) {
+                record = {
+                  spaceId,
+                  nodeToken: matchedRemote.node_token,
+                  objToken: matchedRemote.obj_token,
+                  hash: this.settings.pushConflictPolicy === 'overwrite' ? '' : mdHash,
+                  status: 'completed',
+                  pushedAt: Date.now()
+                };
+                bucket.pushedNodes[mapKey] = record;
+                bucket.pushedNodes[legacyMapKey] = record;
+                await serializedSave();
+              }
+            } else {
+              if (!bucket.pushedNodes[mapKey]) bucket.pushedNodes[mapKey] = record;
+              if (!bucket.pushedNodes[legacyMapKey]) bucket.pushedNodes[legacyMapKey] = record;
+            }
+            if (record && !remoteNodesByToken.has(record.nodeToken)) {
+              // The node was deleted on Feishu; drop the stale local tracking record and recreate cleanly
+              delete bucket.pushedNodes[mapKey];
+              delete bucket.pushedNodes[legacyMapKey];
+              record = null;
+            }
+            const clearAndRewriteRemote = async (isUpdate) => {
+              await runBodyTask(async () => {
+                const safeObj = validId(objToken);
+                const {block} = await api.get('/docx/v1/documents/'+safeObj+'/blocks/'+safeObj);
+                if (!block || block.block_id !== objToken) {
+                  partialCount++;
+                  issues.push(label+'：无法读取远端文档结构，请核对正文');
+                  return;
+                }
+                let remainingKids = Array.isArray(block.children) ? block.children.length : 0;
+                if (remainingKids > 0 && typeof api.del === 'function') {
+                  if (isUpdate) {
+                    record.status = 'pending';
+                    record.hash = mdHash;
+                    await persist();
+                  }
+                  while (remainingKids > 0) {
+                    checkWrite();
+                    const chunk = Math.min(50, remainingKids);
+                    await api.del('/docx/v1/documents/'+safeObj+'/blocks/'+safeObj+'/children/batch_delete', {
+                      start_index: 0,
+                      end_index: chunk
+                    });
+                    remainingKids -= chunk;
+                  }
+                } else if (remainingKids > 0) {
                   partialCount++;
                   issues.push(label+'：上次中断，无法确认远端为空，已停止追加，请核对正文');
+                  return;
+                } else if (isUpdate) {
+                  record.hash = mdHash;
+                }
+                await writeBody(isUpdate);
+              });
+            };
+            if (record && remoteNodesByToken.has(record.nodeToken)) {
+              nodeToken = record.nodeToken;
+              objToken = record.objToken;
+              if (node.file && record.hash !== mdHash) {
+                if (this.settings.pushConflictPolicy === 'overwrite') {
+                  await clearAndRewriteRemote(true);
                 } else {
-                  await writeBody();
+                  skippedCount++;
+                  issues.push(label+'：本地内容有变更，已保留远端版本（可在设置中切换为覆盖更新飞书文档）');
                 }
-              } else if (prev.hasFailedImages && prev.pendingImages?.length) {
-                const remaining = [];
-                for (const image of prev.pendingImages) {
-                  checkWrite();
-                  try {
-                    if (await fillImage(api,this.app.vault,objToken,baseDir,image,checkWrite,true)) continue;
-                  } catch(e) { checkWrite(); }
-                  remaining.push(image);
-                }
-                await finish(remaining);
-              } else if (prev.hasFailedImages) {
+              } else if (record.status === 'pending') {
+                await clearAndRewriteRemote(false);
+              } else if (record.hasFailedImages && record.pendingImages?.length) {
+                await runBodyTask(async () => {
+                  const remaining = [];
+                  for (const image of record.pendingImages) {
+                    checkWrite();
+                    try {
+                      if (await fillImage(api,this.app.vault,objToken,baseDir,image,checkWrite,true)) continue;
+                    } catch(e) { checkWrite(); }
+                    remaining.push(image);
+                  }
+                  await finish(remaining);
+                });
+              } else if (record.hasFailedImages) {
                 partialCount++;
                 issues.push(label+'：旧记录缺少图片位置，需手动核对，已保留原文');
               } else {
@@ -2122,32 +2354,37 @@ module.exports = class FeishuStudy extends Plugin {
             } else {
               const payload = {obj_type:'docx',node_type:'origin',title:node.title || '未命名'};
               if (parentNodeToken) payload.parent_node_token = parentNodeToken;
-              checkWrite();
-              const res = await api.post('/wiki/v2/spaces/'+validId(spaceId)+'/nodes',payload);
+              const res = await createWikiNodeSerial(parentKey, payload);
               nodeToken = res?.node?.node_token;
               objToken = res?.node?.obj_token;
               if (!nodeToken || !objToken) throw Error('建节点结果不确定，请核对远端后再试');
               record = {spaceId,nodeToken,objToken,hash:mdHash,status:'pending',pushedAt:Date.now()};
               bucket.pushedNodes[mapKey] = record;
+              bucket.pushedNodes[legacyMapKey] = record;
               await persist();
-              await writeBody();
+              await runBodyTask(() => writeBody());
             }
 
             async function persist() {
-              try { await self.saveData(self.settings); }
+              try { await serializedSave(); }
               catch(e) { throw Object.assign(Error('迁移进度保存失败，请核对远端：'+e.message),{stopBatch:true}); }
               checkWrite();
             }
-            async function writeBody() {
+            async function writeBody(isUpdate = false) {
               const result = node.file
                 ? await writeFeishuBlocks(api,objToken,markdownToFeishuBlocks(md),checkWrite,null,{vault:self.app.vault,baseDir})
                 : {pendingImages:[]};
-              await finish(result.pendingImages);
+              await finish(result.pendingImages, isUpdate);
             }
-            async function finish(pendingImages) {
+            async function finish(pendingImages, isUpdate = false) {
               const failedImages=pendingImages.map(x=>x.relPath);
-              Object.assign(record,{status:failedImages.length?'partial':'completed',pendingImages,
+              Object.assign(record,{hash:mdHash,status:failedImages.length?'partial':'completed',pendingImages,
                 failedImages,hasFailedImages:Boolean(failedImages.length),pushedAt:Date.now()});
+              if (node.file?.path && !failedImages.length) {
+                const normPath = normalizePath(node.file.path);
+                bucket.importedHashes[normPath] = mdHash;
+                bucket.importedNodes[normPath] = nodeToken;
+              }
               await persist();
               if (failedImages.length) {
                 partialCount++;
@@ -2155,7 +2392,7 @@ module.exports = class FeishuStudy extends Plugin {
                 items.push('部分成功（缺图） · '+label);
               } else {
                 createdCount++;
-                items.push('已完成 · '+label);
+                items.push((isUpdate ? '已更新 · ' : '已完成 · ') + label);
               }
             }
           } catch (e) {
@@ -2177,31 +2414,119 @@ module.exports = class FeishuStudy extends Plugin {
       await pushNodes(tree, '');
       await this.saveData(this.settings);
       this.setSyncStatus('');
+      let reportPath = '';
+      if (!suppressModal) {
+        if (issues.length) {
+          reportPath = await this.writeReportFile('推送报告', '飞书推送报告', issues);
+        }
+        new ResultModal(this.app, {
+          title: '批量推送完成',
+          subtitle: '来源目录：' + localDir + ' → ' + (acct.userName || acct.id) + ' · ' + spaceLabel,
+          stats: [
+            { label: '已推送', value: createdCount, tone: createdCount ? 'ok' : '' },
+            { label: '部分成功', value: partialCount, tone: partialCount ? 'accent' : '' },
+            { label: '跳过', value: skippedCount },
+            { label: '失败', value: failedCount, tone: failedCount ? 'error' : '' }
+          ],
+          issues,
+          items,
+          report: reportPath
+        }).open();
+      }
+      return { spaceId, spaceLabel, localDir, createdCount, partialCount, skippedCount, failedCount, issues, items, reportPath };
+    } catch (e) {
+      this.setSyncStatus('');
+      const allIssues = [localDir + '：' + e.message, ...issues];
+      if (suppressModal) {
+        throw Object.assign(e, { partialResult: { createdCount, partialCount, skippedCount, failedCount, issues: allIssues, items } });
+      }
+      let reportPath = '';
+      try {
+        reportPath = await this.writeReportFile('推送报告', '飞书推送报告（中断）', allIssues);
+      } catch (_) {}
       new ResultModal(this.app, {
-        title: '批量推送完成',
-        subtitle: '来源目录：' + localDir + ' → ' + (acct.userName || acct.id) + ' · ' + spaceLabel,
+        title: '批量推送中断',
+        subtitle: '已推送 ' + createdCount + ' 个节点',
+        issues: allIssues,
+        items,
+        report: reportPath
+      }).open();
+      throw e;
+    } finally {
+      this.setSyncStatus('');
+      this.pushing = false;
+    }
+  }
+  async pushSelectedSpaces() {
+    try {
+      const acct = this.assertWriteAllowed();
+      const targets = this.getTargets(true);
+      if (targets.length === 1) {
+        const t = targets[0];
+        await this.executeBatchPush({
+          localDir: t.dest,
+          targetAccountId: acct.id,
+          targetSpaceId: t.spaceId,
+          targetSpaceName: t.label,
+          autoCreateSpace: false
+        });
+        return;
+      }
+      let createdCount = 0, partialCount = 0, skippedCount = 0, failedCount = 0;
+      const allIssues = [], allItems = [], dirs = [];
+      let abortedErr = null;
+      for (const t of targets) {
+        dirs.push(t.dest + ' → ' + t.label);
+        try {
+          const res = await this.executeBatchPush({
+            localDir: t.dest,
+            targetAccountId: acct.id,
+            targetSpaceId: t.spaceId,
+            targetSpaceName: t.label,
+            autoCreateSpace: false,
+            suppressModal: true
+          });
+          createdCount += res.createdCount;
+          partialCount += res.partialCount;
+          skippedCount += res.skippedCount;
+          failedCount += res.failedCount;
+          allIssues.push(...res.issues);
+          allItems.push(...res.items);
+        } catch (e) {
+          if (e.partialResult) {
+            createdCount += e.partialResult.createdCount;
+            partialCount += e.partialResult.partialCount;
+            skippedCount += e.partialResult.skippedCount;
+            failedCount += e.partialResult.failedCount + 1;
+            allIssues.push(...e.partialResult.issues);
+            allItems.push(...e.partialResult.items);
+          } else {
+            failedCount++;
+            allIssues.push(t.dest + '：' + e.message);
+          }
+          abortedErr = e;
+          break;
+        }
+      }
+      let reportPath = '';
+      if (allIssues.length) {
+        reportPath = await this.writeReportFile('推送报告', abortedErr ? '飞书推送报告（中断）' : '飞书推送报告', allIssues);
+      }
+      new ResultModal(this.app, {
+        title: abortedErr ? '批量推送中断' : '批量推送完成',
+        dirs,
         stats: [
           { label: '已推送', value: createdCount, tone: createdCount ? 'ok' : '' },
           { label: '部分成功', value: partialCount, tone: partialCount ? 'accent' : '' },
           { label: '跳过', value: skippedCount },
           { label: '失败', value: failedCount, tone: failedCount ? 'error' : '' }
         ],
-        issues,
-        items
+        issues: allIssues,
+        items: allItems,
+        report: reportPath
       }).open();
-      return { spaceId, createdCount, partialCount, skippedCount, failedCount };
     } catch (e) {
-      this.setSyncStatus('');
-      new ResultModal(this.app, {
-        title: '批量推送中断',
-        subtitle: '已推送 ' + createdCount + ' 个节点',
-        issues: [e.message, ...issues],
-        items
-      }).open();
-      throw e;
-    } finally {
-      this.setSyncStatus('');
-      this.pushing = false;
+      new Notice('推送失败：' + e.message, 12000);
     }
   }
   pushActiveNote() {
@@ -2273,6 +2598,19 @@ module.exports = class FeishuStudy extends Plugin {
   async ensureDir(path) {
     let current=''; for (const part of path.split('/')) { current=current?current+'/'+part:part; const found=this.app.vault.getAbstractFileByPath(current); if (!found) await this.app.vault.createFolder(current); else if (!('children' in found)) throw Error('路径被文件占用：'+current); }
   }
+  async writeReportFile(prefix, heading, issues) {
+    const reportDir = 'Feishu-Sync-Reports';
+    await this.ensureDir(reportDir);
+    const ts = formatReportTime();
+    let reportPath = normalizePath(reportDir + '/' + prefix + '-' + ts + '.md');
+    let seq = 2;
+    while (this.app.vault.getAbstractFileByPath(reportPath)) {
+      reportPath = normalizePath(reportDir + '/' + prefix + '-' + ts + '-' + seq + '.md');
+      seq++;
+    }
+    await this.app.vault.create(reportPath, formatReportMarkdown(heading, issues));
+    return reportPath;
+  }
   getAssetLimit() {
     const mb = Number(this.settings.maxAssetMB);
     const safeMb = Number.isFinite(mb) && mb >= 1 && mb <= 500 ? Math.round(mb) : 25;
@@ -2315,7 +2653,7 @@ module.exports = class FeishuStudy extends Plugin {
       const targets=this.getTargets();
       const assetLimit=this.getAssetLimit();
       const api=await this.client(); this.assertSession(sessionEpoch); const self=this; const traversed=new Set();
-      const entries=[], docMap=new Map();
+      const entries=[], docMap=new Map(), failedSpaces=new Set();
       async function collect(spaceId, parent, dir) {
         self.assertSession(sessionEpoch);
         const nodes=await api.pages('/wiki/v2/spaces/'+spaceId+'/nodes',parent ? {parent_node_token:parent} : {});
@@ -2324,9 +2662,10 @@ module.exports = class FeishuStudy extends Plugin {
           const id=validId(n.node_token); if (traversed.has(id)) {issues.push('重复节点 '+id); continue;} traversed.add(id);
           const base=safeName(n.title);
           const nameKey=base.toLowerCase();
-          if(names.has(nameKey)) {issues.push((n.title||id)+'：同级名称冲突，已跳过'); continue;}
+          const itemLabel=normalizePath(dir+'/'+base);
+          if(names.has(nameKey)) {issues.push(itemLabel+'：同级名称冲突，已跳过'); continue;}
           names.add(nameKey);
-          entries.push({n,id,base,dir});
+          entries.push({n,id,base,dir,spaceId});
           if (n.obj_type === 'docx') {
             const linkTarget=normalizePath(dir+'/'+base);
             docMap.set(id,linkTarget);
@@ -2337,15 +2676,16 @@ module.exports = class FeishuStudy extends Plugin {
         if (childDirs.length) {
           await runPool(childDirs, 4, async ({id, title, subDir}) => {
             try { await collect(spaceId, id, subDir); }
-            catch(e){ issues.push(title+' 子目录失败 '+e.message); }
+            catch(e){ failedSpaces.add(spaceId); issues.push(title+' 子目录失败 '+e.message); }
           });
         }
       }
       await runPool(targets, 3, async (t) => {
         this.setSyncStatus(modeLabel+'：扫描 '+t.label+'…');
         try { await collect(t.spaceId,null,t.dest); }
-        catch(e) { issues.push('知识库「'+t.label+'」读取失败：'+e.message); }
+        catch(e) { failedSpaces.add(t.spaceId); issues.push('知识库「'+t.label+'」读取失败：'+e.message); }
       });
+      const isStaleTracked=(trackedId, spaceId)=>Boolean(trackedId && !failedSpaces.has(spaceId) && !traversed.has(trackedId));
       let doneCount=0;
       const totalCount=entries.length;
       const hasMissingAssets=(text, dir)=>{
@@ -2356,7 +2696,7 @@ module.exports = class FeishuStudy extends Plugin {
         }
         return false;
       };
-      await runPool(entries, 3, async ({n,id,base,dir}) => {
+      await runPool(entries, 3, async ({n,id,base,dir,spaceId}) => {
         self.assertSession(sessionEpoch);
         doneCount++;
         const shortName=(n.title||id).slice(0,18);
@@ -2366,8 +2706,14 @@ module.exports = class FeishuStudy extends Plugin {
           const file=normalizePath(dir+'/'+base+'.md');
           try {
             const existing=self.app.vault.getAbstractFileByPath(file);
-            const trackedNode=self.settings.importedNodes?.[file];
-            if (existing && trackedNode && trackedNode !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
+            let trackedNode=self.settings.importedNodes?.[file];
+            if (existing && trackedNode && trackedNode !== id) {
+              if (isStaleTracked(trackedNode, spaceId)) {
+                if (!dry) { self.settings.importedNodes[file]=id; trackedNode=id; }
+              } else {
+                skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过');
+              }
+            }
             const remoteTime=Number(n.obj_edit_time)*1000;
             const oldRemote=Number(self.settings.remoteTimes[file]);
             if (!dry && existing && self.settings.fastSkip !== false && Number.isFinite(remoteTime) && remoteTime>0 && Number.isFinite(oldRemote) && oldRemote>0 && remoteTime===oldRemote) {
@@ -2446,7 +2792,7 @@ module.exports = class FeishuStudy extends Plugin {
                   const h=digest(content);
                   if(self.settings.importedHashes[file]!==h) {self.settings.importedHashes[file]=h; metaChanged=true;}
                   if(remoteTime>0 && remoteTime!==oldRemote) {self.settings.remoteTimes[file]=remoteTime; metaChanged=true;}
-                  if(!self.settings.importedNodes[file]) {self.settings.importedNodes[file]=id; metaChanged=true;}
+                  if(self.settings.importedNodes[file]!==id) {self.settings.importedNodes[file]=id; metaChanged=true;}
                   if(metaChanged) await self.saveData(self.settings);
                   if(restoredAssets) updated++; else skipped++;
                 } else if (!shouldReplace(prior)) {
@@ -2493,8 +2839,14 @@ module.exports = class FeishuStudy extends Plugin {
             const hash=digest(new Uint8Array(downloaded.bytes));
             const existing=self.app.vault.getAbstractFileByPath(targetFile);
             if (existing && !self.settings.importedHashes[targetFile]) { skipped++; throw Error('已有文件未受插件跟踪，未覆盖'); }
-            const trackedBin=self.settings.importedNodes?.[targetFile];
-            if (existing && trackedBin && trackedBin !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
+            let trackedBin=self.settings.importedNodes?.[targetFile];
+            if (existing && trackedBin && trackedBin !== id) {
+              if (isStaleTracked(trackedBin, spaceId)) {
+                if (!dry) { self.settings.importedNodes[targetFile]=id; trackedBin=id; }
+              } else {
+                skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过');
+              }
+            }
             const oldRemote=Number(self.settings.remoteTimes[targetFile]);
             const shouldReplaceBin=localHash=>{
               if(self.settings.conflictPolicy==='remote') return true;
@@ -2520,7 +2872,7 @@ module.exports = class FeishuStudy extends Plugin {
               } else if (localHash===hash) {
                 let metaChanged=false;
                 if(remoteTime>0 && remoteTime!==oldRemote) {self.settings.remoteTimes[targetFile]=remoteTime; metaChanged=true;}
-                if(!self.settings.importedNodes[targetFile]) {self.settings.importedNodes[targetFile]=id; metaChanged=true;}
+                if(self.settings.importedNodes[targetFile]!==id) {self.settings.importedNodes[targetFile]=id; metaChanged=true;}
                 if(metaChanged) await self.saveData(self.settings);
                 skipped++;
               } else {
@@ -2542,8 +2894,14 @@ module.exports = class FeishuStudy extends Plugin {
           const file=normalizePath(dir+'/'+base+'.md');
           try {
             const existing=self.app.vault.getAbstractFileByPath(file);
-            const trackedNode=self.settings.importedNodes?.[file];
-            if (existing && trackedNode && trackedNode !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
+            let trackedNode=self.settings.importedNodes?.[file];
+            if (existing && trackedNode && trackedNode !== id) {
+              if (isStaleTracked(trackedNode, spaceId)) {
+                if (!dry) { self.settings.importedNodes[file]=id; trackedNode=id; }
+              } else {
+                skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过');
+              }
+            }
             const remoteTime=Number(n.obj_edit_time)*1000;
             const oldRemote=Number(self.settings.remoteTimes[file]);
             if (!dry && existing && self.settings.fastSkip !== false && Number.isFinite(remoteTime) && remoteTime>0 && Number.isFinite(oldRemote) && oldRemote>0 && remoteTime===oldRemote) {
@@ -2569,7 +2927,7 @@ module.exports = class FeishuStudy extends Plugin {
               const prior=await self.app.vault.read(existing);
               if (prior===content) {
                 const h=digest(content);
-                if (self.settings.importedHashes[file]!==h || !self.settings.importedNodes[file] || (remoteTime>0 && remoteTime!==oldRemote)) {
+                if (self.settings.importedHashes[file]!==h || self.settings.importedNodes[file]!==id || (remoteTime>0 && remoteTime!==oldRemote)) {
                   self.settings.importedHashes[file]=h; self.settings.importedNodes[file]=id; if(remoteTime>0) self.settings.remoteTimes[file]=remoteTime; await self.saveData(self.settings);
                 }
                 skipped++;
@@ -2596,8 +2954,14 @@ module.exports = class FeishuStudy extends Plugin {
             const remoteTime=Number(n.obj_edit_time)*1000;
             const existing=self.app.vault.getAbstractFileByPath(targetFile);
             const oldRemote=Number(self.settings.remoteTimes[targetFile]);
-            const trackedBin=self.settings.importedNodes?.[targetFile];
-            if (existing && trackedBin && trackedBin !== id) { skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过'); }
+            let trackedBin=self.settings.importedNodes?.[targetFile];
+            if (existing && trackedBin && trackedBin !== id) {
+              if (isStaleTracked(trackedBin, spaceId)) {
+                if (!dry) { self.settings.importedNodes[targetFile]=id; trackedBin=id; }
+              } else {
+                skipped++; throw Error('已有文件对应其他飞书节点，为防误覆盖已跳过');
+              }
+            }
             if (!dry && existing && self.settings.importedHashes[targetFile] && self.settings.fastSkip !== false && Number.isFinite(remoteTime) && remoteTime>0 && Number.isFinite(oldRemote) && oldRemote>0 && remoteTime===oldRemote) {
               skipped++; return;
             }
@@ -2610,7 +2974,7 @@ module.exports = class FeishuStudy extends Plugin {
               if (existing) {
                 const localHash=digest(new Uint8Array(await self.app.vault.readBinary(existing)));
                 if (localHash===hash) {
-                  if (self.settings.importedHashes[targetFile]!==hash || !self.settings.importedNodes[targetFile] || (remoteTime>0 && remoteTime!==oldRemote)) {
+                  if (self.settings.importedHashes[targetFile]!==hash || self.settings.importedNodes[targetFile]!==id || (remoteTime>0 && remoteTime!==oldRemote)) {
                     self.settings.importedHashes[targetFile]=hash; self.settings.importedNodes[targetFile]=id; if(remoteTime>0) self.settings.remoteTimes[targetFile]=remoteTime; await self.saveData(self.settings);
                   }
                   skipped++;
@@ -2639,10 +3003,7 @@ module.exports = class FeishuStudy extends Plugin {
       if(dry) {
         let dryReport='';
         if (issues.length) {
-          const reportDir='Feishu-Sync-Reports';
-          await this.ensureDir(reportDir);
-          dryReport=normalizePath(reportDir+'/预检报告-'+formatReportTime()+'.md');
-          await this.app.vault.create(dryReport,formatReportMarkdown('飞书预检报告',issues));
+          dryReport=await this.writeReportFile('预检报告','飞书预检报告',issues);
         }
         const title=(targets.length===1?targets[0].label:targets.length+' 个知识库')+' 预检结果';
         new ResultModal(this.app,{
@@ -2661,10 +3022,7 @@ module.exports = class FeishuStudy extends Plugin {
       await this.saveSettingsState();
       let reportPath='';
       if (issues.length) {
-        const reportDir='Feishu-Sync-Reports';
-        await this.ensureDir(reportDir);
-        reportPath=normalizePath(reportDir+'/导入报告-'+formatReportTime()+'.md');
-        await this.app.vault.create(reportPath,formatReportMarkdown('飞书导入报告',issues));
+        reportPath=await this.writeReportFile('导入报告','飞书导入报告',issues);
       }
       if (silent) {
         if (created || updated || issues.length) {
@@ -2717,68 +3075,159 @@ class Settings extends PluginSettingTab {
     };
     button(top,'刷新知识库',async btn=>{
       btn.disabled=true;
-      try { await plugin.fetchSpaces(); this.display(); }
+      try {
+        const refreshed = await plugin.fetchSpaces();
+        new Notice(refreshed.length ? ('已刷新，共 ' + refreshed.length + ' 个知识库') : '已刷新，当前账号下暂无知识库');
+        this.display();
+      }
       catch(e){new Notice('刷新失败：'+e.message);}
       finally {btn.disabled=false;}
     },'refresh-cw');
-    const more = panel.createDiv({cls:'fws-more'});
-    more.hidden=true;
-    if(canWrite) button(top,'批量推送',()=>new BatchPushModal(this.app,plugin).open());
-    const moreBtn=button(top,'管理',btn=>{
-      more.hidden=!more.hidden;
-      btn.setAttribute('aria-expanded',String(!more.hidden));
-      btn.setText(more.hidden?'管理':'收起');
-    });
-    moreBtn.setAttribute('aria-expanded','false');
-    const field = (hint, label, submit) => {
-      const line=more.createDiv({cls:'fws-bar'});
-      const input=line.createEl('input',{type:'text',attr:{placeholder:hint,'aria-label':hint}});
-      const btn=button(line,label,async b=>{
-        b.disabled=true;
-        input.readOnly=true;
-        try { await submit(input.value.trim()); this.display(); }
-        catch(e){new Notice(e.message,10000); input.readOnly=false; b.disabled=false;}
+    const isReadWriteAcct = active?.permissionMode === 'readwrite';
+    const isPushMode = canWrite && s.spaceActionMode === 'push';
+    if(isReadWriteAcct) {
+      const modeSwitch = top.createDiv({attr:{style:'display:inline-flex;gap:4px;align-items:center;'}});
+      const dlBtn = button(modeSwitch, '下载', async () => { s.spaceActionMode = 'download'; await plugin.saveData(s); this.display(); });
+      const ulBtn = button(modeSwitch, '推送', async () => {
+        if (!canWrite) { new Notice('请先在上方账号栏点击「🔒 已锁写入」解锁后再切换推送'); return; }
+        s.spaceActionMode = 'push'; await plugin.saveData(s); this.display();
       });
-      btn.disabled=true;
-      input.addEventListener('input',()=>{btn.disabled=!input.value.trim() || input.readOnly;});
-    };
-    if(canWrite){
-      field('新知识库名称 · '+(active.label||active.userName||'当前账号'),'新建知识库',async name=>{
-        const result=await plugin.createWikiSpace(name,active.id);
-        new Notice(result.message,12000);
-      });
+      if (!canWrite) ulBtn.title = '请先解锁上方账号的写入保护锁';
+      if (!isPushMode) dlBtn.addClass('mod-cta'); else ulBtn.addClass('mod-cta');
     }
-    field('知识库设置页链接或 ID','手动添加',async value=>{
-      const id=extractSpaceId(value);
-      if(!id) throw Error('请输入有效的知识库 ID 或设置页链接');
-      if(s.spaces.some(x=>x.space_id===id)) throw Error('该知识库已在列表中');
-      s.spaces.push({space_id:id,name:id,dest:plugin.getDefaultDestPrefix()+safeName(id),enabled:true,manual:true});
-      await plugin.saveSettingsState();
-    });
 
     const list=panel.createDiv({cls:'fws-list'});
-    if(!s.spaces.length) list.createDiv({cls:'fws-muted',text:canWrite?'暂无知识库，可刷新或在「管理」中新建。':'暂无知识库，可刷新或在「管理」中手动添加。'});
+    if(!s.spaces.length) list.createDiv({cls:'fws-muted',text:canWrite?'暂无知识库，可刷新或点击下方「+ 新建知识库」。':'暂无知识库，可刷新或点击下方「+ 手动添加」。'});
+    let inlineRow=null, inlineMode='';
+    const closeInline=()=>{ if(inlineRow){ inlineRow.remove(); inlineRow=null; inlineMode=''; } };
+    const openInline=(mode)=>{
+      if(inlineRow && inlineMode===mode){ closeInline(); return; }
+      closeInline();
+      inlineMode=mode;
+      inlineRow=list.createDiv({cls:'fws-bar'});
+      if(mode==='create' && canWrite){
+        let pickedDir='';
+        const pickerBtn=inlineRow.createEl('button',{
+          cls:'dropdown',
+          text:'选择本地目录…',
+          attr:{type:'button',style:'flex:1;min-width:0;text-align:left;padding-right:28px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'}
+        });
+        inlineRow.createEl('span',{text:'→',cls:'fws-muted',attr:{style:'margin:0;flex-shrink:0;'}});
+        const nameInput=inlineRow.createEl('input',{type:'text',attr:{placeholder:'飞书知识库名',style:'width:32%;min-width:0;'}});
+        const submitBtn=button(inlineRow,'创建',async b=>{
+          const dir=pickedDir.trim(), name=nameInput.value.trim();
+          if(!name) return;
+          b.disabled=true; nameInput.readOnly=true; pickerBtn.disabled=true;
+          try {
+            const result=await plugin.createWikiSpace(name,active.id);
+            const spId=result?.space?.space_id;
+            if(spId){
+              const defaultDest=plugin.getDefaultDestPrefix()+safeName(result.space.name||name);
+              const cur=s.spaces.find(x=>x.space_id===spId);
+              if(cur){ if(!cur.dest) cur.dest=defaultDest; if(dir) cur.pushSrc=dir; cur.enabled=true; await plugin.saveSettingsState(); }
+              else { s.spaces.push({space_id:spId,name:result.space.name||name,dest:defaultDest,pushSrc:dir||defaultDest,enabled:true,manual:false}); await plugin.saveSettingsState(); }
+            }
+            new Notice(result.message,10000);
+            this.display();
+          } catch(e){ new Notice(e.message,10000); nameInput.readOnly=false; pickerBtn.disabled=false; b.disabled=false; }
+        });
+        submitBtn.addClass('mod-cta');
+        submitBtn.disabled=true;
+        const syncCreateBtn=()=>{ submitBtn.disabled=!nameInput.value.trim() || nameInput.readOnly; };
+        pickerBtn.addEventListener('click',()=>{
+          openCascadingFolderMenu(this.app.vault,pickerBtn,pickedDir,(dir)=>{
+            pickedDir=dir;
+            pickerBtn.setText(dir);
+            pickerBtn.title=dir;
+            const seg=String(dir||'').split('/').pop()||'';
+            const suggested=seg.replace(/^(?:Feishu|[^-]+)-/,'')||seg;
+            if(suggested) nameInput.value=suggested;
+            syncCreateBtn();
+          });
+        });
+        nameInput.addEventListener('input',syncCreateBtn);
+        button(inlineRow,'取消',closeInline);
+        pickerBtn.focus();
+      } else {
+        const inlineInput=inlineRow.createEl('input',{type:'text',attr:{placeholder:'输入知识库 ID 或设置页链接',style:'flex:1;min-width:0;'}});
+        const submitBtn=button(inlineRow,'添加',async b=>{
+          const val=inlineInput.value.trim();
+          if(!val) return;
+          b.disabled=true; inlineInput.readOnly=true;
+          try {
+            const id=extractSpaceId(val);
+            if(!id) throw Error('请输入有效的知识库 ID 或设置页链接');
+            if(s.spaces.some(x=>x.space_id===id)) throw Error('该知识库已在列表中');
+            s.spaces.push({space_id:id,name:id,dest:plugin.getDefaultDestPrefix()+safeName(id),enabled:true,manual:true});
+            await plugin.saveSettingsState();
+            this.display();
+          } catch(e){ new Notice(e.message,10000); inlineInput.readOnly=false; b.disabled=false; }
+        });
+        submitBtn.addClass('mod-cta');
+        submitBtn.disabled=true;
+        inlineInput.addEventListener('input',()=>{ submitBtn.disabled=!inlineInput.value.trim() || inlineInput.readOnly; });
+        button(inlineRow,'取消',closeInline);
+        inlineInput.focus();
+      }
+    };
+
     const footer=panel.createDiv({cls:'fws-bar'});
     footer.createEl('span',{cls:'fws-muted',text:'上次同步 · '+formatDisplayTime(s.lastSyncTime)});
-    const preview=button(footer,'只读预检',()=>plugin.runImport(true));
-    const sync=button(footer,'立即同步',()=>plugin.confirmImport());
+    if(isPushMode && canWrite) {
+      button(footer,'+ 新建知识库',()=>openInline('create'));
+    } else {
+      button(footer,'+ 手动添加',()=>openInline('manual'));
+    }
+    const preview=isPushMode?null:button(footer,'只读预检',()=>plugin.runImport(true));
+    const sync=button(footer,isPushMode?'立即推送':'立即下载',()=>isPushMode?plugin.pushSelectedSpaces():plugin.confirmImport());
     sync.addClass('mod-cta');
     const update=()=>{
       const n=s.spaces.filter(x=>x.enabled).length;
-      count.setText('已选 '+n+' / '+s.spaces.length);
-      preview.disabled=sync.disabled=!n;
+      count.setText((isPushMode?'推送 · 已选 ':'下载 · 已选 ')+n+' / '+s.spaces.length);
+      sync.disabled=!n;
+      if(preview) preview.disabled=!n;
     };
     for(const item of s.spaces){
       const row=list.createDiv({cls:'fws-bar'});
       const id=item.space_id;
-      const title=row.createEl('span',{text:item.name,cls:'fws-title',attr:{title:item.name+' · ID '+id}});
-      title.addEventListener('click',()=>new Notice(item.name+' · ID '+id));
-      const path=row.createEl('input',{type:'text',attr:{placeholder:'本地目录','aria-label':item.name+' 保存目录'}});
-      path.value=item.dest||'';
-      path.addEventListener('input',async()=>{
-        const current=s.spaces.find(x=>x.space_id===id);
-        if(current){current.dest=path.value.trim();await plugin.saveSettingsState();}
-      });
+      const makeTitle=()=>{
+        const title=row.createEl('span',{text:item.name,cls:'fws-title',attr:{title:item.name+' · ID '+id}});
+        title.addEventListener('click',()=>new Notice(item.name+' · ID '+id));
+      };
+      const makePath=()=>{
+        if (isPushMode) {
+          const wrap=row.createDiv({attr:{style:'display:flex;align-items:center;gap:4px;width:48%;min-width:0;'}});
+          const path=wrap.createEl('input',{type:'text',attr:{placeholder:'推送来源目录','aria-label':item.name+' 推送来源目录',style:'flex:1;width:auto;min-width:0;'}});
+          path.value=item.pushSrc||item.dest||'';
+          path.addEventListener('input',async()=>{
+            const current=s.spaces.find(x=>x.space_id===id);
+            if(current){current.pushSrc=path.value.trim();await plugin.saveSettingsState();}
+          });
+          button(wrap,'选择推送来源目录',()=>{
+            openCascadingFolderMenu(this.app.vault,wrap,path.value.trim(),async(picked)=>{
+              path.value=picked;
+              const current=s.spaces.find(x=>x.space_id===id);
+              if(current){current.pushSrc=picked;await plugin.saveSettingsState();}
+            });
+          },'folder');
+        } else {
+          const path=row.createEl('input',{type:'text',attr:{placeholder:'下载保存目录','aria-label':item.name+' 下载保存目录'}});
+          path.value=item.dest||'';
+          path.addEventListener('input',async()=>{
+            const current=s.spaces.find(x=>x.space_id===id);
+            if(current){current.dest=path.value.trim();await plugin.saveSettingsState();}
+          });
+        }
+      };
+      if (isPushMode) {
+        makePath();
+        row.createEl('span',{text:'→',cls:'fws-muted',attr:{style:'margin:0;flex-shrink:0;'}});
+        makeTitle();
+      } else {
+        makeTitle();
+        row.createEl('span',{text:'→',cls:'fws-muted',attr:{style:'margin:0;flex-shrink:0;'}});
+        makePath();
+      }
       if(item.manual) button(row,'移除此手动项',async()=>{
         s.spaces=s.spaces.filter(x=>x.space_id!==id);
         await plugin.saveSettingsState();
@@ -2887,7 +3336,9 @@ class Settings extends PluginSettingTab {
     this.renderSpaces(el, s);
 
     new Setting(el).setHeading().setName('同步设置');
-    new Setting(el).setName('处理冲突').setDesc('仅飞书到本地。保留本地修改时遇冲突跳过；按时间处理时较新一方生效；以云端为主时直接用飞书内容覆盖本地修改。').addDropdown(d=>d.addOption('protect','保留本地修改（默认）').addOption('newest','按最后修改时间').addOption('remote','以云端为主（覆盖本地）').setValue(s.conflictPolicy||'protect').onChange(async v=>{s.conflictPolicy=v;await this.plugin.saveData(s);}));
+    new Setting(el).setName('目录组织方式').setDesc('切换后会同步更新当前账号列表的默认保存路径：根目录平铺（用户名-知识库名）或按账号建总目录（用户名/用户名-知识库名）。').addDropdown(d=>d.addOption('flat','根目录平铺（默认）').addOption('grouped','按账号建总目录').setValue(s.dirLayout||'flat').onChange(async v=>{s.dirLayout=v;this.plugin.applyDirLayoutToSpaces();await this.plugin.saveSettingsState();this.display();}));
+    new Setting(el).setName('下载冲突处理').setDesc('飞书到本地：保留本地修改时遇冲突跳过；按时间处理时较新一方生效；以云端为主时直接用飞书内容覆盖本地修改。').addDropdown(d=>d.addOption('protect','保留本地修改（默认）').addOption('newest','按最后修改时间').addOption('remote','以云端为主（覆盖本地）').setValue(s.conflictPolicy||'protect').onChange(async v=>{s.conflictPolicy=v;await this.plugin.saveData(s);}));
+    new Setting(el).setName('推送变更处理').setDesc('本地到飞书：保留远端版本时仅推送新增笔记；覆盖更新时将清空飞书对应文档旧正文并写入本地最新内容（保持原文档链接与子目录不变）。').addDropdown(d=>d.addOption('protect','保留远端版本（默认，仅推新增）').addOption('overwrite','覆盖更新飞书文档（以本地为主）').setValue(s.pushConflictPolicy||'protect').onChange(async v=>{s.pushConflictPolicy=v;await this.plugin.saveData(s);}));
     new Setting(el).setName('增量同步').setDesc('开启后按飞书修改时间跳过未变动文档和文件（省流量）；本地素材缺失时会自动补拉。').addToggle(tg=>tg.setValue(s.fastSkip!==false).onChange(async v=>{s.fastSkip=v;await this.plugin.saveData(s);}));
     new Setting(el).setName('启动时自动同步').setDesc('打开 Obsidian 5 秒后在后台静默同步一次。').addToggle(tg=>tg.setValue(Boolean(s.syncOnStartup)).onChange(async v=>{s.syncOnStartup=v;await this.plugin.saveData(s);}));
     new Setting(el).setName('自动同步').setDesc('按下方间隔在后台静默同步，不弹出打断窗口；有变更或异常时仅在右上角轻提示。').addToggle(tg=>tg.setValue(Boolean(s.autoSync)).onChange(async v=>{s.autoSync=v;await this.plugin.saveData(s);this.plugin.setupAutoSync();}));
