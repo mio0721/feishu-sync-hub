@@ -347,7 +347,9 @@ const mockVault = {
       { name: 'Intro.md', basename: 'Intro', extension: 'md', path: 'Alice-Study/Intro.md', text: 'Intro body' }
     ]
   } : null,
-  read: async (f) => f.text
+  read: async (f) => f.text,
+  createFolder: async () => {},
+  create: async () => {}
 };
 const tree = collectLocalFolderTree(mockVault, 'Alice-Study');
 assert.equal(countTreeNodes(tree), 3);
@@ -473,6 +475,8 @@ await batchPlugin.executeBatchPush(opts);
 assert.equal(remote.length,3);
 assert.equal(bucket.pushedNodes['sp_new::Alice-Study/ML.md'].status,'completed');
 bucket.pushedNodes={};
+bucket.importedNodes={};
+remote.length=0;
 mockVault.read=async()=> '![pic](./_assets/pic.png)';
 assert.equal((await batchPlugin.executeBatchPush(opts)).partialCount,3);
 const one=await batchPlugin.executePushNote(tree[0].file,bAcct.id,'sp_new','Study');

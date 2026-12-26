@@ -343,14 +343,14 @@ async function feishuRequest(opts, maxRetries = 5) {
   for (let i = 0; ; i++) {
     if (isWrite) await paceWrite();
     const r = await requestUrl({ ...opts, throw: false });
-    let rateLimited = [429, 502, 503, 504].includes(r.status);
-    if (!rateLimited && (r.status === 400 || r.status === 500)) {
+    // For write requests, only retry explicit rate-limit / lock errors where the server rejected the write before committing.
+    // Never auto-retry 5xx on POST/PATCH since the server may have already committed the write.
+    let rateLimited = r.status === 429 || (!isWrite && [500, 502, 503, 504].includes(r.status));
+    if (!rateLimited && (r.status === 400 || (!isWrite && r.status === 500))) {
       try {
         const code = r.json?.code;
-        if (code === 99991400 || code === 131009 || (r.status === 500 && !code)) rateLimited = true;
-      } catch (_) {
-        if (r.status === 500) rateLimited = true;
-      }
+        if (code === 99991400 || code === 131009) rateLimited = true;
+      } catch (_) {}
     }
     if (i >= maxRetries || !rateLimited) return r;
     const baseMs = Math.min(5000, Math.round(700 * Math.pow(1.8, i)));
